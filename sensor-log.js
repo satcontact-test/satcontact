@@ -1,0 +1,432 @@
+/*
+ * sensor-log.js — журнал датчиков и «отметки» для проверки AR SatContact на телефоне по USB (задача 5-02).
+ * НЕ часть сайта. Запускается из консоли DevTools (edge://inspect → inspect) на странице сайта,
+ * открытой на телефоне; работает и на ПК вместе с ar-pc-shim.js.
+ *
+ * Как загрузить (страница открыта с ПК через проброс порта, http://localhost:<порт>/satcontact/):
+ *   var s = document.createElement('script'); s.src = '/shim/sensor-log.js'; document.head.appendChild(s);
+ * На опубликованном сайте (https) файла /shim/ нет: вставить в консоль весь текст этого файла.
+ *
+ * Что умеет (всё — из консоли):
+ *   arLog.info()            — модель телефона, версии Android и Chrome, экран, камера, строка GPS, кеши;
+ *   arLog.mark('ровно')     — отметка: средние alpha/beta/gamma за последние 0,5 с и что из них следует:
+ *                              курс «как считает версия 1.2» (360 − alpha), курс оси камеры по полной
+ *                              матрице, высота оси камеры, наклон вбок; печатает таблицу отметок и разности
+ *                              с первой отметкой;
+ *   arLog.record(10)        — записать поток событий ориентации 10 секунд (обе ленты);
+ *   arLog.state()           — что сейчас рисует AR: курс камеры по матрице AR и поправка AR
+ *                              (калибровка + склонение) = курс по матрице AR − курс оси камеры по датчику;
+ *   arLog.snap('имя.png')   — снимок: кадр камеры + линии + метки одной картинкой, сохранить на ПК;
+ *   arLog.save('имя.json')  — сохранить отметки, записи и сведения на ПК (POST /__save/, сервер serve.py);
+ *   copy(arLog.json())      — то же в буфер обмена ПК (работает только в консоли DevTools).
+ * Каждое нажатие «Зафиксировать» в AR записывается отметкой само (метка 'fix:<тело>').
+ *
+ * Без консоли: если тег скрипта дописан в копию (make_copy.py --inject-log), открыть на телефоне адрес
+ * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Сохранить». То же из консоли:
+ * arLog.panel().
+ */
+(function () {
+  'use strict';
+  if (window.arLog) { console.log('arLog уже загружен'); return; }
+  // Тег, дописанный в копию index.html (make_copy.py --inject-log), молчит, пока в адресе нет ?arlog=1
+  var cs = document.currentScript;
+  var wantPanel = /[?&]arlog=1(&|$)/.test(location.search);
+  if (cs && cs.dataset && cs.dataset.when === 'arlog' && !wantPanel) return;
+
+  var DEG = Math.PI / 180, RAD = 180 / Math.PI;
+  var BUF_MS = 3000;
+  var abs = [], rel = [];           // последние события: {t, a, b, g}
+  var counts = { abs: 0, rel: 0, absNull: 0, relNull: 0, since: Date.now() };
+  var marks = [], records = [], fixes = 0;
+  var recording = null;
+  var tap = { calls: 0, last: null, pendingSnap: null };
+  var perm = {};
+
+  function norm360(a) { return ((a % 360) + 360) % 360; }
+  function norm180(a) { a = norm360(a); return a >= 180 ? a - 360 : a; }
+  function r3(v) { return v == null ? null : Math.round(v * 1000) / 1000; }
+  function clamp1(v) { return v > 1 ? 1 : (v < -1 ? -1 : v); }
+
+  // Что следует из углов события (R = Rz(alpha)·Rx(beta)·Ry(gamma), ось камеры = −z устройства)
+  function derive(a, b, g) {
+    var al = a * DEG, be = b * DEG, ga = g * DEG;
+    var ca = Math.cos(al), sa = Math.sin(al), cb = Math.cos(be), sb = Math.sin(be), cg = Math.cos(ga), sg = Math.sin(ga);
+    var fx = -(cg * sa * sb + ca * sg), fy = -(sa * sg - ca * cg * sb), fz = -(cb * cg);
+    var R20 = -cb * sg, R21 = sb;
+    return {
+      headingOld: norm360(360 - a),                          // курс камеры, как его берёт ar.js 1.2 при «Зафиксировать»
+      headingAxis: norm360(Math.atan2(fx, fy) * RAD),        // курс оси камеры по полной матрице
+      elevAxis: Math.asin(clamp1(fz)) * RAD,                 // высота оси камеры над горизонтом
+      roll: Math.atan2(-R20, R21) * RAD                      // наклон вбок вокруг оси камеры (плюс — по часовой)
+    };
+  }
+
+  function onAbs(e) {
+    counts.abs++;
+    if (e.alpha == null) { counts.absNull++; return; }
+    var s = { t: Date.now(), a: e.alpha, b: e.beta || 0, g: e.gamma || 0 };
+    abs.push(s);
+    while (abs.length && s.t - abs[0].t > BUF_MS) abs.shift();
+    if (recording) recording.abs.push([s.t - recording.t0, r3(s.a), r3(s.b), r3(s.g)]);
+  }
+  function onRel(e) {
+    counts.rel++;
+    if (e.alpha == null) { counts.relNull++; return; }
+    var s = { t: Date.now(), a: e.alpha, b: e.beta || 0, g: e.gamma || 0, absolute: !!e.absolute };
+    rel.push(s);
+    while (rel.length && s.t - rel[0].t > BUF_MS) rel.shift();
+    if (recording) recording.rel.push([s.t - recording.t0, r3(s.a), r3(s.b), r3(s.g)]);
+  }
+
+  // Среднее по последним ms миллисекундам (углы — через синус и косинус)
+  function mean(buf, ms) {
+    var now = Date.now(), n = 0, sa = 0, ca = 0, sb = 0, cb = 0, sg = 0, cg = 0;
+    for (var i = buf.length - 1; i >= 0; i--) {
+      if (now - buf[i].t > ms) break;
+      n++;
+      sa += Math.sin(buf[i].a * DEG); ca += Math.cos(buf[i].a * DEG);
+      sb += Math.sin(buf[i].b * DEG); cb += Math.cos(buf[i].b * DEG);
+      sg += Math.sin(buf[i].g * DEG); cg += Math.cos(buf[i].g * DEG);
+    }
+    if (!n) return null;
+    return { n: n, a: norm360(Math.atan2(sa, ca) * RAD), b: Math.atan2(sb, cb) * RAD, g: Math.atan2(sg, cg) * RAD };
+  }
+
+  function rateHz(buf) {
+    if (buf.length < 2) return 0;
+    var dt = (buf[buf.length - 1].t - buf[0].t) / 1000;
+    return dt > 0 ? (buf.length - 1) / dt : 0;
+  }
+
+  function mark(label) {
+    var m = mean(abs, 500);
+    var src = 'deviceorientationabsolute';
+    if (!m) { m = mean(rel, 500); src = 'deviceorientation'; }
+    if (!m) {
+      console.warn('arLog: событий ориентации нет (за последние 0,5 с). Всего получено: абсолютных ' +
+        counts.abs + ', обычных ' + counts.rel);
+      return null;
+    }
+    var d = derive(m.a, m.b, m.g);
+    var rec = {
+      label: String(label || ('отметка ' + (marks.length + 1))), time: new Date().toISOString(), source: src, samples: m.n,
+      alpha: r3(m.a), beta: r3(m.b), gamma: r3(m.g),
+      headingOld: r3(d.headingOld), headingAxis: r3(d.headingAxis), elevAxis: r3(d.elevAxis), roll: r3(d.roll)
+    };
+    var st = state();
+    if (st && st.arCameraAz != null) { rec.arCameraAz = st.arCameraAz; rec.arCorrection = st.arCorrection; }
+    marks.push(rec);
+    table();
+    return rec;
+  }
+
+  function table() {
+    var first = marks[0];
+    var rows = marks.map(function (m) {
+      return {
+        'отметка': m.label,
+        'alpha': m.alpha, 'beta': m.beta, 'gamma': m.gamma,
+        'курс 1.2 (360−alpha)': m.headingOld,
+        'курс оси камеры': m.headingAxis,
+        'высота оси': m.elevAxis,
+        'наклон вбок': m.roll,
+        'Δ курс 1.2 от первой': r3(norm180(m.headingOld - first.headingOld)),
+        'Δ курс оси от первой': r3(norm180(m.headingAxis - first.headingAxis)),
+        'Δ высота от первой': r3(m.elevAxis - first.elevAxis)
+      };
+    });
+    if (console.table) console.table(rows); else console.log(JSON.stringify(rows, null, 1));
+    return rows;
+  }
+
+  function record(seconds) {
+    seconds = seconds || 10;
+    if (recording) { console.warn('arLog: запись уже идёт'); return null; }
+    recording = { label: 'запись ' + (records.length + 1), time: new Date().toISOString(), t0: Date.now(), seconds: seconds, abs: [], rel: [] };
+    console.log('arLog: пишу ' + seconds + ' с…');
+    return new Promise(function (res) {
+      setTimeout(function () {
+        var r = recording;
+        recording = null;
+        r.absHz = r3(r.abs.length / seconds);
+        r.relHz = r3(r.rel.length / seconds);
+        records.push(r);
+        console.log('arLog: записано событий: абсолютных ' + r.abs.length + ' (' + r.absHz + ' в секунду), обычных ' +
+          r.rel.length + ' (' + r.relHz + ' в секунду)');
+        res({ label: r.label, abs: r.abs.length, rel: r.rel.length, absHz: r.absHz, relHz: r.relHz });
+      }, seconds * 1000);
+    });
+  }
+
+  // Подслушать рендер AR (не меняя его): матрица кадра и список спутников
+  function installTap() {
+    var r = window.SatContactArRender;
+    if (!r || !r.draw || r.draw.__arLogTap) return !!(r && r.draw);
+    var origDraw = r.draw;
+    var wrapped = function (params) {
+      var res = origDraw.apply(this, arguments);
+      try {
+        tap.calls++;
+        var m = params && params.orientationMatrix;
+        // с задачи 5-05 (v32) угол обзора один — по длинной стороне кадра потока; фокус в px отдаёт getView()
+        var view = r.getView ? r.getView() : null;
+        tap.last = { time: Date.now(), mode: params.mode, focusedId: params.focusedId,
+                     fovLongDeg: params.fovLongDeg, streamWidth: params.streamWidth, streamHeight: params.streamHeight,
+                     focalPx: view ? view.focalPx : null, viewWidth: view ? view.width : null, viewHeight: view ? view.height : null,
+                     matrix: m ? Array.prototype.slice.call(m) : null, satellites: (params.satellites || []).length };
+        if (tap.pendingSnap) { var job = tap.pendingSnap; tap.pendingSnap = null; job(composite()); }
+      } catch (err) { tap.error = String(err); }
+      return res;
+    };
+    wrapped.__arLogTap = true;
+    r.draw = wrapped;
+    return true;
+  }
+
+  function state() {
+    installTap();
+    var out = {
+      arState: window.SatContactAr ? window.SatContactAr.getState() : null,
+      focusedId: window.SatContactAr ? window.SatContactAr.getFocusedId() : null,
+      drawCalls: tap.calls
+    };
+    var m = mean(abs, 500);
+    if (m) {
+      var d = derive(m.a, m.b, m.g);
+      out.sensor = { alpha: r3(m.a), beta: r3(m.b), gamma: r3(m.g), headingAxis: r3(d.headingAxis), elevAxis: r3(d.elevAxis), roll: r3(d.roll) };
+    }
+    if (tap.last && tap.last.matrix && Date.now() - tap.last.time < 2000) {
+      var mm = tap.last.matrix;
+      var az = norm360(Math.atan2(-mm[6], -mm[7]) * RAD);
+      out.arCameraAz = r3(az);
+      out.arCameraEl = r3(Math.asin(clamp1(-mm[8])) * RAD);
+      out.camera = { fovLongDeg: tap.last.fovLongDeg, stream: [tap.last.streamWidth, tap.last.streamHeight],
+                     focalPx: r3(tap.last.focalPx), view: [tap.last.viewWidth, tap.last.viewHeight] };
+      out.feed = window.SatContactAr && window.SatContactAr.getSensorState ? window.SatContactAr.getSensorState().feed : null;
+      out.satellitesInFrame = tap.last.satellites;
+      if (out.sensor) {
+        // поправка AR = калибровка + магнитное склонение (их сумма; по отдельности снаружи не видны)
+        out.arCorrection = r3(norm180(az - out.sensor.headingAxis));
+      }
+    } else {
+      out.note = 'AR сейчас не рисует (панель калибровки или AR закрыт): матрицы кадра нет';
+    }
+    return out;
+  }
+
+  function composite() {
+    var c2 = document.getElementById('arCanvas');
+    var cg = document.getElementById('arCanvasGL');
+    var v = document.getElementById('arVideo');
+    var r = c2 ? c2.getBoundingClientRect() : { width: innerWidth, height: innerHeight };
+    var out = document.createElement('canvas');
+    out.width = Math.max(2, Math.round(r.width));
+    out.height = Math.max(2, Math.round(r.height));
+    var ctx = out.getContext('2d');
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, out.width, out.height);
+    try {
+      if (v && v.videoWidth) {
+        var s = Math.max(out.width / v.videoWidth, out.height / v.videoHeight);   // как object-fit: cover
+        var dw = v.videoWidth * s, dh = v.videoHeight * s;
+        ctx.drawImage(v, (out.width - dw) / 2, (out.height - dh) / 2, dw, dh);
+      }
+      if (cg && cg.width) ctx.drawImage(cg, 0, 0, out.width, out.height);
+      if (c2 && c2.width) ctx.drawImage(c2, 0, 0, out.width, out.height);
+    } catch (err) { tap.compositeError = String(err); }
+    return out;
+  }
+
+  async function snap(name) {
+    installTap();
+    var canvas = await new Promise(function (res) {
+      var done = false;
+      tap.pendingSnap = function (c) { if (!done) { done = true; res(c); } };
+      setTimeout(function () { if (!done) { done = true; tap.pendingSnap = null; res(composite()); } }, 1200);
+    });
+    var blob = await new Promise(function (res) { canvas.toBlob(res, 'image/png'); });
+    var out = { width: canvas.width, height: canvas.height, bytes: blob ? blob.size : 0 };
+    if (blob) out.saved = await post(name || ('snap-' + Date.now() + '.png'), blob);
+    return out;
+  }
+
+  async function info() {
+    var out = {
+      time: new Date().toISOString(),
+      url: location.origin + location.pathname,
+      userAgent: navigator.userAgent,
+      isSecureContext: window.isSecureContext,
+      screen: { width: screen.width, height: screen.height, dpr: window.devicePixelRatio, innerWidth: innerWidth, innerHeight: innerHeight,
+                orientation: (screen.orientation && screen.orientation.type) || null },
+      standalone: window.matchMedia && window.matchMedia('(display-mode: standalone)').matches,
+      events: { absolute: counts.abs, absoluteNull: counts.absNull, absoluteHz: r3(rateHz(abs)),
+                relative: counts.rel, relativeNull: counts.relNull, relativeHz: r3(rateHz(rel)),
+                hasAbsoluteEvent: 'ondeviceorientationabsolute' in window },
+      requestPermission: perm,
+      wakeLock: 'wakeLock' in navigator,
+      gpsRow: ['arGpsIndicator', 'arGpsCoords', 'arGpsAge'].map(function (id) { var e = document.getElementById(id); return e ? e.textContent.trim() : null; }),
+      camera: window.SatContactAr && window.SatContactAr.getCamera ? window.SatContactAr.getCamera() : null,  // с 5-05 (v32)
+      fov: window.SatContactAr && window.SatContactAr.getFov ? window.SatContactAr.getFov() : null           // версия 1.2
+    };
+    try {
+      if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+        var h = await navigator.userAgentData.getHighEntropyValues(['model', 'platform', 'platformVersion', 'fullVersionList']);
+        out.device = { model: h.model, platform: h.platform, platformVersion: h.platformVersion,
+                       browsers: (h.fullVersionList || []).map(function (b) { return b.brand + ' ' + b.version; }) };
+      }
+    } catch (err) { out.deviceError = String(err); }
+    try {
+      var v = document.getElementById('arVideo');
+      var tr = v && v.srcObject ? v.srcObject.getVideoTracks()[0] : null;
+      if (tr) {
+        var s = tr.getSettings();
+        out.camera = { label: tr.label, width: s.width, height: s.height, frameRate: s.frameRate, facingMode: s.facingMode,
+                       aspectRatio: s.aspectRatio, zoom: s.zoom, elementWidth: v.clientWidth, elementHeight: v.clientHeight,
+                       videoWidth: v.videoWidth, videoHeight: v.videoHeight };
+      } else {
+        out.camera = 'AR не открыт — камера не включена';
+      }
+    } catch (err) { out.cameraError = String(err); }
+    try { out.cacheNames = await caches.keys(); } catch (err) { out.cacheNames = String(err); }
+    try {
+      var names = ['geolocation', 'camera', 'accelerometer', 'gyroscope', 'magnetometer'];
+      out.permissions = {};
+      for (var i = 0; i < names.length; i++) {
+        try { out.permissions[names[i]] = (await navigator.permissions.query({ name: names[i] })).state; }
+        catch (e2) { out.permissions[names[i]] = 'нет ответа'; }
+      }
+    } catch (err) { /* нет Permissions API */ }
+    console.log(JSON.stringify(out, null, 1));
+    return out;
+  }
+
+  async function data() {
+    return { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state() };
+  }
+
+  // Сохранить файлом на самом телефоне (тестовый сайт в интернете: сервера serve.py нет)
+  function download(name, body) {
+    try {
+      var blob = body instanceof Blob ? body : new Blob([body], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url; a.download = name; a.style.display = 'none';
+      document.body.appendChild(a); a.click();
+      setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 4000);
+      return { status: 200, text: 'файл скачан на телефон: ' + name, where: 'phone' };
+    } catch (err) {
+      return { status: 0, text: 'не скачался: ' + err };
+    }
+  }
+
+  async function post(name, body) {
+    var local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+    if (!local) return download(name, body);
+    try {
+      var r = await fetch('/__save/' + encodeURIComponent(name), { method: 'POST', body: body });
+      return { status: r.status, text: (await r.text()).trim() };
+    } catch (err) {
+      return { status: 0, text: 'не сохранилось (' + err + '): страница открыта не с сервера serve.py — возьми copy(arLog.json())' };
+    }
+  }
+
+  var lastJson = '';
+  async function save(name) {
+    var d = await data();
+    lastJson = JSON.stringify(d, null, 1);
+    var res = await post(name || ('arlog-' + Date.now() + '.json'), lastJson);
+    console.log('arLog: ' + JSON.stringify(res));
+    return res;
+  }
+
+  // Отметка на каждое нажатие «Зафиксировать» (до того, как его обработает сайт)
+  document.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest ? e.target.closest('#arCalibFixBtn') : null;
+    if (!t || t.disabled) return;
+    fixes++;
+    // v32: кнопки целей .ar-view__calib-target[data-calib-target]; версия 1.2: .ar-view__phase2-body[data-body]
+    var sel = document.querySelector('.ar-view__calib-target.selected, .ar-view__phase2-body.selected');
+    mark('fix:' + (sel ? (sel.dataset.calibTarget || sel.dataset.body) : '?'));
+  }, true);
+
+  window.addEventListener('deviceorientationabsolute', onAbs);
+  window.addEventListener('deviceorientation', onRel);
+
+  // Разрешение на датчики журнал сам не просит: с v32 его просит сайт при входе в AR, и чужой запрос без
+  // нажатия мог бы испортить проверку входа. Только отмечаем, есть ли функция.
+  ['DeviceOrientationEvent', 'DeviceMotionEvent'].forEach(function (name) {
+    var C = window[name];
+    perm[name] = (C && typeof C.requestPermission === 'function') ? 'функция есть (журнал не вызывает)' : 'функции requestPermission нет';
+  });
+  installTap();
+
+  /* ---------- кнопки на экране телефона (адрес с ?arlog=1 или arLog.panel()) ---------- */
+  var panelEl = null, statusEl = null, markBtn = null;
+
+  function stamp() {
+    var d = new Date();
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+
+  function say(text) { if (statusEl) statusEl.textContent = text; }
+
+  function panel() {
+    if (panelEl) return 'панель уже показана';
+    panelEl = document.createElement('div');
+    panelEl.id = 'arLogPanel';
+    panelEl.style.cssText = 'position:fixed;left:6px;top:15%;z-index:99998;display:flex;flex-direction:column;gap:5px;' +
+      'max-width:124px;font:12px sans-serif';
+    function btn(text, fn) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = text;
+      b.style.cssText = 'padding:7px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.5);' +
+        'background:rgba(0,0,0,0.55);color:#fff;font:12px sans-serif;text-align:left';
+      b.addEventListener('click', function (e) { e.stopPropagation(); fn(); });
+      panelEl.appendChild(b);
+      return b;
+    }
+    markBtn = btn('Отметка 1', function () {
+      var m = mark('отметка ' + (marks.length + 1));
+      if (!m) { say('датчики молчат'); return; }
+      say('№' + marks.length + ': курс 1.2 ' + m.headingOld.toFixed(1) + '°, по оси ' + m.headingAxis.toFixed(1) +
+        '°, высота ' + m.elevAxis.toFixed(1) + '°, наклон ' + m.roll.toFixed(1) + '°' +
+        (m.arCorrection != null ? ', поправка AR ' + m.arCorrection.toFixed(2) + '°' : ''));
+      markBtn.textContent = 'Отметка ' + (marks.length + 1);
+    });
+    btn('Снимок', function () {
+      say('снимаю…');
+      snap('arsnap-' + stamp() + '.png').then(function (r) {
+        say(r.saved && r.saved.status === 200 ? (r.saved.where === 'phone' ? r.saved.text : 'снимок сохранён на ПК') :
+          'снимок не сохранён: ' + (r.saved ? r.saved.text : 'нет кадра'));
+      });
+    });
+    btn('Сохранить', function () {
+      say('сохраняю…');
+      var name = 'arlog-' + stamp() + '.json';
+      save(name).then(function (r) {
+        say(r.status === 200 ? (r.where === 'phone' ? r.text : 'сохранено на ПК: ' + name) : 'не сохранено: ' + r.text);
+      });
+    });
+    statusEl = document.createElement('div');
+    statusEl.style.cssText = 'padding:4px 6px;border-radius:6px;background:rgba(0,0,0,0.55);color:#9effa0;font:11px monospace';
+    statusEl.textContent = 'журнал датчиков включён';
+    panelEl.appendChild(statusEl);
+    document.body.appendChild(panelEl);
+    return 'панель показана';
+  }
+
+  if (wantPanel) {
+    if (document.body) panel(); else document.addEventListener('DOMContentLoaded', panel);
+  }
+
+  window.arLog = {
+    info: info, mark: mark, table: table, record: record, state: state, snap: snap, save: save, data: data, panel: panel,
+    json: function () { return lastJson || JSON.stringify({ marks: marks, records: records }, null, 1); },
+    clear: function () { marks.length = 0; records.length = 0; return 'очищено'; },
+    _derive: derive
+  };
+  console.log('arLog загружен. Команды: arLog.info(), arLog.mark("ровно"), arLog.record(10), arLog.state(), ' +
+    'arLog.snap("имя.png"), arLog.save("имя.json")');
+})();
