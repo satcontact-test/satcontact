@@ -18,11 +18,13 @@
  *                              (калибровка + склонение) = курс по матрице AR − курс оси камеры по датчику;
  *   arLog.snap('имя.png')   — снимок: кадр камеры + линии + метки одной картинкой, сохранить на ПК;
  *   arLog.save('имя.json')  — сохранить отметки, записи и сведения на ПК (POST /__save/, сервер serve.py);
+ *   arLog.camera()          — опыт «Камера» (задача 5-10): дорожка камеры AR, список камер, снимок takePhoto() и
+ *                              числа его EXIF (сам снимок не сохраняется) — отметка «camera-probe»;
  *   copy(arLog.json())      — то же в буфер обмена ПК (работает только в консоли DevTools).
  * Каждое нажатие «Зафиксировать» в AR записывается отметкой само (метка 'fix:<тело>').
  *
  * Без консоли: если тег скрипта дописан в копию (make_copy.py --inject-log), открыть на телефоне адрес
- * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Сохранить». То же из консоли:
+ * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Камера» (опыт 5-10), «Сохранить». То же из консоли:
  * arLog.panel().
  */
 (function () {
@@ -320,6 +322,9 @@
       wakeLock: 'wakeLock' in navigator,
       gpsRow: ['arGpsIndicator', 'arGpsCoords', 'arGpsAge'].map(function (id) { var e = document.getElementById(id); return e ? e.textContent.trim() : null; }),
       camera: window.SatContactAr && window.SatContactAr.getCamera ? window.SatContactAr.getCamera() : null,  // с 5-05 (v32)
+      // с 5-10: модель камеры AR целиком — угол и откуда он, ключ камеры, какая камера открыта и почему (choice),
+      // лупа, состояние хранения углов (fovStore). Поле camera ниже заменяется настройками дорожки — это не затирается.
+      arCamera: window.SatContactAr && window.SatContactAr.getCamera ? window.SatContactAr.getCamera() : null,
       fov: window.SatContactAr && window.SatContactAr.getFov ? window.SatContactAr.getFov() : null           // версия 1.2
     };
     try {
@@ -415,6 +420,142 @@
   });
   installTap();
 
+  /* ---------- опыт «Камера» (задача 5-10): что браузер говорит о камере AR и что в EXIF снимка ----------
+   * Только по кнопке: снимок takePhoto() на ~0,5 с прерывает картинку AR. Сам снимок не сохраняется — только числа EXIF
+   * (фокус в мм, фокус в пересчёте на 35 мм, размер снимка, производитель и модель) и что из них следует для угла.
+   * Остальное: метка, настройки, возможности и ограничения дорожки камеры AR; список камер (метки, без номеров
+   * устройств); модель камеры AR (SatContactAr.getCamera()). Итог — отметка «camera-probe» в журнале. */
+  function exifRational(dv, at, le) {
+    var n = dv.getUint32(at, le), d = dv.getUint32(at + 4, le);
+    return d ? n / d : null;
+  }
+
+  /** Записи одного IFD TIFF: { тег: значение } (ASCII, SHORT, LONG, RATIONAL — что нужно для угла камеры). */
+  function exifIfd(dv, tiff, ifdOff, le) {
+    var out = {};
+    if (tiff + ifdOff + 2 > dv.byteLength) return out;
+    var count = dv.getUint16(tiff + ifdOff, le);
+    for (var i = 0; i < count; i++) {
+      var e = tiff + ifdOff + 2 + i * 12;
+      if (e + 12 > dv.byteLength) break;
+      var tag = dv.getUint16(e, le), type = dv.getUint16(e + 2, le), n = dv.getUint32(e + 4, le);
+      var valAt = e + 8, size = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 }[type] || 0;
+      if (size * n > 4) valAt = tiff + dv.getUint32(e + 8, le);
+      if (valAt + size * n > dv.byteLength) continue;
+      if (type === 2) {
+        var s = '';
+        for (var k = 0; k < n; k++) { var ch = dv.getUint8(valAt + k); if (!ch) break; s += String.fromCharCode(ch); }
+        out[tag] = s.trim();
+      } else if (type === 3) out[tag] = dv.getUint16(valAt, le);
+      else if (type === 4) out[tag] = dv.getUint32(valAt, le);
+      else if (type === 5) out[tag] = exifRational(dv, valAt, le);
+    }
+    return out;
+  }
+
+  /** Разбор JPEG: размер кадра (SOF) и нужные теги EXIF. */
+  function parseJpegExif(buf) {
+    var dv = new DataView(buf), out = {};
+    if (dv.byteLength < 4 || dv.getUint16(0) !== 0xFFD8) return { error: 'не JPEG' };
+    var off = 2;
+    while (off + 4 <= dv.byteLength && dv.getUint8(off) === 0xFF) {
+      var marker = dv.getUint8(off + 1);
+      if (marker === 0xD9 || marker === 0xDA) break;          // конец или начало данных картинки
+      var len = dv.getUint16(off + 2);
+      if (marker === 0xE1 && off + 10 <= dv.byteLength && dv.getUint32(off + 4) === 0x45786966) {   // «Exif»
+        var tiff = off + 10, le = dv.getUint16(tiff) === 0x4949;
+        if (dv.getUint16(tiff + 2, le) === 42) {
+          var ifd0 = exifIfd(dv, tiff, dv.getUint32(tiff + 4, le), le);
+          out.make = ifd0[0x010F] || null;
+          out.model = ifd0[0x0110] || null;
+          out.orientation = ifd0[0x0112] || null;
+          if (ifd0[0x8769]) {
+            var ex = exifIfd(dv, tiff, ifd0[0x8769], le);
+            out.focalLengthMm = ex[0x920A] != null ? ex[0x920A] : null;
+            out.focalLength35mm = ex[0xA405] != null ? ex[0xA405] : null;
+            out.digitalZoomRatio = ex[0xA404] != null ? ex[0xA404] : null;
+            out.pixelX = ex[0xA002] || null;
+            out.pixelY = ex[0xA003] || null;
+            out.focalPlaneXRes = ex[0xA20E] || null;
+            out.focalPlaneYRes = ex[0xA20F] || null;
+            out.focalPlaneUnit = ex[0xA210] || null;
+          }
+        }
+      }
+      if ((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) || (marker >= 0xC9 && marker <= 0xCB) ||
+          (marker >= 0xCD && marker <= 0xCF)) {
+        out.height = dv.getUint16(off + 5);
+        out.width = dv.getUint16(off + 7);
+      }
+      off += 2 + len;
+    }
+    return out;
+  }
+
+  /** Угол по длинной стороне снимка из EXIF: по фокусу в пересчёте на 35 мм (диагональ 43,27 мм) и по размеру матрицы. */
+  function exifFov(ex) {
+    var res = {};
+    var L = Math.max(ex.width || 0, ex.height || 0), S = Math.min(ex.width || 0, ex.height || 0);
+    if (ex.focalLength35mm > 0) {
+      var diag = 2 * Math.atan(43.267 / 2 / ex.focalLength35mm);
+      res.diagonalDeg = r3(diag * RAD);
+      if (L > 0 && S > 0) res.longSideDeg = r3(2 * Math.atan(Math.tan(diag / 2) * L / Math.sqrt(L * L + S * S)) * RAD);
+    }
+    var unitMm = { 2: 25.4, 3: 10, 4: 1, 5: 0.001 }[ex.focalPlaneUnit];
+    var px = Math.max(ex.pixelX || 0, ex.pixelY || 0) || L;
+    var res2 = ex.pixelX >= ex.pixelY ? ex.focalPlaneXRes : ex.focalPlaneYRes;
+    if (ex.focalLengthMm > 0 && unitMm && res2 > 0 && px > 0) {
+      var sensorLongMm = px / res2 * unitMm;
+      res.sensorLongMm = r3(sensorLongMm);
+      res.longSideBySensorDeg = r3(2 * Math.atan(sensorLongMm / 2 / ex.focalLengthMm) * RAD);
+    }
+    return res;
+  }
+
+  async function cameraProbe() {
+    var out = { label: 'camera-probe', time: new Date().toISOString() };
+    var v = document.getElementById('arVideo');
+    var tr = v && v.srcObject && v.srcObject.getVideoTracks ? v.srcObject.getVideoTracks()[0] : null;
+    if (!tr) { out.error = 'AR не открыт — камера не включена'; marks.push(out); return out; }
+    out.track = { label: tr.label, settings: tr.getSettings ? tr.getSettings() : null,
+      capabilities: tr.getCapabilities ? tr.getCapabilities() : null, constraints: tr.getConstraints ? tr.getConstraints() : null };
+    try {
+      var devs = await navigator.mediaDevices.enumerateDevices();
+      out.devices = devs.filter(function (d) { return d.kind === 'videoinput'; }).map(function (d) { return d.label; });
+    } catch (err) { out.devicesError = String(err); }
+    try { out.arCamera = window.SatContactAr && window.SatContactAr.getCamera ? window.SatContactAr.getCamera() : null; } catch (err) { out.arCameraError = String(err); }
+    if (typeof window.ImageCapture !== 'function') {
+      out.photoError = 'ImageCapture нет в этом браузере';
+    } else {
+      var ic = new window.ImageCapture(tr);
+      try { out.photoCapabilities = await ic.getPhotoCapabilities(); } catch (err) { out.photoCapabilitiesError = String(err); }
+      try { out.photoSettings = await ic.getPhotoSettings(); } catch (err) { out.photoSettingsError = String(err); }
+      var blob = null;
+      try { blob = await ic.takePhoto({ fillLightMode: 'off' }); }
+      catch (err) {
+        out.photoFirstError = String(err);
+        try { blob = await ic.takePhoto(); } catch (err2) { out.photoError = String(err2); }
+      }
+      if (blob) {
+        out.photo = { type: blob.type, bytes: blob.size };
+        try {
+          out.exif = parseJpegExif(await blob.arrayBuffer());
+          out.exifFov = exifFov(out.exif);
+        } catch (err) { out.exifError = String(err); }
+      }
+    }
+    // угол AR сейчас и что дал бы EXIF — для сравнения с замером угла на снимках (phone-analysis/fovfit.py)
+    var arFov = out.arCamera ? out.arCamera.fovLongDeg : null;
+    out.summary = 'камера ' + (tr.label || '?') + '; AR ' + (arFov != null ? arFov + '°' : '—') +
+      (out.exif && !out.exif.error ? '; EXIF: ' + (out.exif.focalLengthMm != null ? r3(out.exif.focalLengthMm) + ' мм' : 'фокуса нет') +
+        (out.exif.focalLength35mm ? ', ' + out.exif.focalLength35mm + ' мм экв.' : ', экв. нет') +
+        (out.exifFov && out.exifFov.longSideDeg ? ' → по длинной стороне снимка ' + out.exifFov.longSideDeg + '°' : '') +
+        (out.exifFov && out.exifFov.longSideBySensorDeg ? ' (по матрице ' + out.exifFov.longSideBySensorDeg + '°)' : '') : '; снимка нет: ' +
+        (out.photoError || out.exifError || '?'));
+    marks.push(out);
+    return out;
+  }
+
   /* ---------- кнопки на экране телефона (адрес с ?arlog=1 или arLog.panel()) ---------- */
   var panelEl = null, statusEl = null, markBtn = null, liveEl = null;
   var manualMarks = 0;   // только нажатия кнопки «Отметка»; записи «Зафиксировать» номер не занимают
@@ -474,6 +615,12 @@
           (r.mark ? '; положение телефона записано в журнал' : '; положение не записано: датчики не прислали углов'));
       });
     });
+    btn('Камера', function () {
+      say('камера: снимок и EXIF… (картинка на миг замрёт)');
+      cameraProbe().then(function (r) {
+        say(r.error ? 'камера: ' + r.error : 'камера записана в журнал: ' + r.summary);
+      }, function (err) { say('камера: не вышло — ' + err); });
+    });
     btn('Сохранить', function () {
       say('сохраняю…');
       var name = 'arlog-' + stamp() + '.json';
@@ -525,6 +672,7 @@
 
   window.arLog = {
     info: info, mark: mark, table: table, record: record, state: state, snap: snap, save: save, data: data, panel: panel,
+    camera: cameraProbe, _parseJpegExif: parseJpegExif, _exifFov: exifFov,
     json: function () { return lastJson || JSON.stringify({ marks: marks, records: records }, null, 1); },
     clear: function () { marks.length = 0; records.length = 0; return 'очищено'; },
     _derive: derive
