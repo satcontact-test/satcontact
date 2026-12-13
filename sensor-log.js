@@ -116,6 +116,8 @@
     var st = state();
     if (st && st.arCameraAz != null) { rec.arCameraAz = st.arCameraAz; rec.arCorrection = st.arCorrection; }
     marks.push(rec);
+    // надпись кнопки — номер следующей отметки, в том числе после автоматической отметки «Зафиксировать»
+    if (markBtn) markBtn.textContent = 'Отметка ' + (marks.length + 1);
     table();
     return rec;
   }
@@ -346,7 +348,8 @@
     fixes++;
     // v32: кнопки целей .ar-view__calib-target[data-calib-target]; версия 1.2: .ar-view__phase2-body[data-body]
     var sel = document.querySelector('.ar-view__calib-target.selected, .ar-view__phase2-body.selected');
-    mark('fix:' + (sel ? (sel.dataset.calibTarget || sel.dataset.body) : '?'));
+    var fm = mark('fix:' + (sel ? (sel.dataset.calibTarget || sel.dataset.body) : '?'));
+    if (fm) say('№' + marks.length + ' записана сама: «Зафиксировать» (' + fm.label.slice(4) + ')');
   }, true);
 
   window.addEventListener('deviceorientationabsolute', onAbs);
