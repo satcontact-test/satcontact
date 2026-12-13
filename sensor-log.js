@@ -116,8 +116,6 @@
     var st = state();
     if (st && st.arCameraAz != null) { rec.arCameraAz = st.arCameraAz; rec.arCorrection = st.arCorrection; }
     marks.push(rec);
-    // надпись кнопки — номер следующей отметки, в том числе после автоматической отметки «Зафиксировать»
-    if (markBtn) markBtn.textContent = 'Отметка ' + (marks.length + 1);
     table();
     return rec;
   }
@@ -349,7 +347,7 @@
     // v32: кнопки целей .ar-view__calib-target[data-calib-target]; версия 1.2: .ar-view__phase2-body[data-body]
     var sel = document.querySelector('.ar-view__calib-target.selected, .ar-view__phase2-body.selected');
     var fm = mark('fix:' + (sel ? (sel.dataset.calibTarget || sel.dataset.body) : '?'));
-    if (fm) say('№' + marks.length + ' записана сама: «Зафиксировать» (' + fm.label.slice(4) + ')');
+    if (fm) say('калибровка «' + fm.label.slice(4) + '» записана в журнал; следующая ваша — Отметка ' + (manualMarks + 1));
   }, true);
 
   window.addEventListener('deviceorientationabsolute', onAbs);
@@ -365,6 +363,7 @@
 
   /* ---------- кнопки на экране телефона (адрес с ?arlog=1 или arLog.panel()) ---------- */
   var panelEl = null, statusEl = null, markBtn = null;
+  var manualMarks = 0;   // только нажатия кнопки «Отметка»; записи «Зафиксировать» номер не занимают
 
   function stamp() {
     var d = new Date();
@@ -391,12 +390,13 @@
       return b;
     }
     markBtn = btn('Отметка 1', function () {
-      var m = mark('отметка ' + (marks.length + 1));
+      var m = mark('отметка ' + (manualMarks + 1));
       if (!m) { say('датчики молчат'); return; }
-      say('№' + marks.length + ': курс 1.2 ' + m.headingOld.toFixed(1) + '°, по оси ' + m.headingAxis.toFixed(1) +
+      manualMarks++;
+      say('Отметка ' + manualMarks + ': курс 1.2 ' + m.headingOld.toFixed(1) + '°, по оси ' + m.headingAxis.toFixed(1) +
         '°, высота ' + m.elevAxis.toFixed(1) + '°, наклон ' + m.roll.toFixed(1) + '°' +
         (m.arCorrection != null ? ', поправка AR ' + m.arCorrection.toFixed(2) + '°' : ''));
-      markBtn.textContent = 'Отметка ' + (marks.length + 1);
+      markBtn.textContent = 'Отметка ' + (manualMarks + 1);
     });
     btn('Снимок', function () {
       say('снимаю…');
