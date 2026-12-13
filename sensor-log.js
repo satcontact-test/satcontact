@@ -128,7 +128,8 @@
     var st = state();
     if (st && st.arCameraAz != null) {
       rec.arCameraAz = st.arCameraAz; rec.arCameraEl = st.arCameraEl; rec.arCorrection = st.arCorrection;
-      rec.feed = st.feed; rec.camera = st.camera;
+      rec.feed = st.feed; rec.camera = st.camera; rec.arMatrix = st.arMatrix;
+      if (st.landmarkScreen) rec.landmarkScreen = st.landmarkScreen;
     }
     if (st && st.targets) rec.targets = st.targets;          // где сайт считает Солнце, Луну и ориентир сейчас
     if (st && st.landmark) rec.landmark = st.landmark;
@@ -191,7 +192,9 @@
         tap.last = { time: Date.now(), mode: params.mode, focusedId: params.focusedId,
                      fovLongDeg: params.fovLongDeg, streamWidth: params.streamWidth, streamHeight: params.streamHeight,
                      focalPx: view ? view.focalPx : null, viewWidth: view ? view.width : null, viewHeight: view ? view.height : null,
-                     matrix: m ? Array.prototype.slice.call(m) : null, satellites: (params.satellites || []).length };
+                     matrix: m ? Array.prototype.slice.call(m) : null, satellites: (params.satellites || []).length,
+                     // с 5-06: метка ориентира этого кадра — { azimuth, elevation, x, y, visible } в px холста
+                     landmarkScreen: r.getLandmark ? r.getLandmark() : null };
         if (tap.pendingSnap) { var job = tap.pendingSnap; tap.pendingSnap = null; job(composite()); }
       } catch (err) { tap.error = String(err); }
       return res;
@@ -236,6 +239,13 @@
                      focalPx: r3(tap.last.focalPx), view: [tap.last.viewWidth, tap.last.viewHeight] };
       out.feed = window.SatContactAr && window.SatContactAr.getSensorState ? window.SatContactAr.getSensorState().feed : null;
       out.satellitesInFrame = tap.last.satellites;
+      // Матрица кадра AR (Rᵀ, построчно) и место метки ориентира на экране — по ним начальник считает настоящий угол
+      // обзора камеры: поворот между снимками известен из матрицы, а положение предмета на снимке — из картинки.
+      out.arMatrix = mm.map(function (v) { return Math.round(v * 1e6) / 1e6; });
+      if (tap.last.landmarkScreen) {
+        var ls = tap.last.landmarkScreen;
+        out.landmarkScreen = { x: r3(ls.x), y: r3(ls.y), visible: ls.visible, azimuth: r3(ls.azimuth), elevation: r3(ls.elevation) };
+      }
       if (out.sensor) {
         // поправка AR = калибровка + магнитное склонение (их сумма; по отдельности снаружи не видны)
         out.arCorrection = r3(norm180(az - out.sensor.headingAxis));
@@ -285,9 +295,12 @@
       tap.pendingSnap = function (c) { if (!done) { done = true; res(c); } };
       setTimeout(function () { if (!done) { done = true; tap.pendingSnap = null; res(composite()); } }, 1200);
     });
+    // Снимок сам записывает отметку «snap:<имя>»: как стоял телефон, матрица кадра AR и где метка ориентира
+    name = name || ('snap-' + Date.now() + '.png');
+    var sm = mark('snap:' + name);
     var blob = await new Promise(function (res) { canvas.toBlob(res, 'image/png'); });
-    var out = { width: canvas.width, height: canvas.height, bytes: blob ? blob.size : 0 };
-    if (blob) out.saved = await post(name || ('snap-' + Date.now() + '.png'), blob);
+    var out = { width: canvas.width, height: canvas.height, bytes: blob ? blob.size : 0, mark: sm ? sm.label : null };
+    if (blob) out.saved = await post(name, blob);
     return out;
   }
 
@@ -456,8 +469,9 @@
     btn('Снимок', function () {
       say('снимаю…');
       snap('arsnap-' + stamp() + '.png').then(function (r) {
-        say(r.saved && r.saved.status === 200 ? (r.saved.where === 'phone' ? r.saved.text : 'снимок сохранён на ПК') :
-          'снимок не сохранён: ' + (r.saved ? r.saved.text : 'нет кадра'));
+        say((r.saved && r.saved.status === 200 ? (r.saved.where === 'phone' ? r.saved.text : 'снимок сохранён на ПК') :
+          'снимок не сохранён: ' + (r.saved ? r.saved.text : 'нет кадра')) +
+          (r.mark ? '; положение телефона записано в журнал' : '; положение не записано: датчики не прислали углов'));
       });
     });
     btn('Сохранить', function () {
