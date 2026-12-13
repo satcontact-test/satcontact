@@ -418,13 +418,26 @@
     if (panelEl) return 'панель уже показана';
     panelEl = document.createElement('div');
     panelEl.id = 'arLogPanel';
-    panelEl.style.cssText = 'position:fixed;left:6px;top:15%;z-index:99998;display:flex;flex-direction:column;gap:5px;' +
-      'max-width:150px;font:12px sans-serif';
+    // Под кнопкой «Назад», у левого края; до середины экрана (там прицел) не доходит, сворачивается кнопкой «Журнал»
+    panelEl.style.cssText = 'position:fixed;left:6px;top:64px;z-index:99998;display:flex;flex-direction:column;gap:4px;' +
+      'max-width:138px;font:12px sans-serif';
+    var toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.textContent = 'Журнал ▾';
+    toggle.style.cssText = 'padding:4px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.35);' +
+      'background:rgba(0,0,0,0.45);color:#cfd8dc;font:11px sans-serif;text-align:left';
+    toggle.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var hide = toggle.textContent.indexOf('▾') >= 0;
+      Array.prototype.forEach.call(panelEl.children, function (c) { if (c !== toggle) c.style.display = hide ? 'none' : ''; });
+      toggle.textContent = hide ? 'Журнал ▸' : 'Журнал ▾';
+    });
+    panelEl.appendChild(toggle);
     function btn(text, fn) {
       var b = document.createElement('button');
       b.type = 'button';
       b.textContent = text;
-      b.style.cssText = 'padding:7px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.5);' +
+      b.style.cssText = 'padding:5px 8px;border-radius:8px;border:1px solid rgba(255,255,255,0.5);' +
         'background:rgba(0,0,0,0.55);color:#fff;font:12px sans-serif;text-align:left';
       b.addEventListener('click', function (e) { e.stopPropagation(); fn(); });
       panelEl.appendChild(b);
@@ -455,7 +468,7 @@
       });
     });
     statusEl = document.createElement('div');
-    statusEl.style.cssText = 'padding:4px 6px;border-radius:6px;background:rgba(0,0,0,0.55);color:#9effa0;font:11px monospace';
+    statusEl.style.cssText = 'padding:4px 6px;border-radius:6px;background:rgba(0,0,0,0.55);color:#9effa0;font:10px monospace';
     statusEl.textContent = 'журнал датчиков включён';
     panelEl.appendChild(statusEl);
     // Живая строка: наклон, высота и курс оси камеры сейчас; после калибровки — поправка AR и где Солнце, Луна и
