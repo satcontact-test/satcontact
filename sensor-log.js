@@ -98,12 +98,23 @@
     return dt > 0 ? (buf.length - 1) / dt : 0;
   }
 
+  // Углы «сейчас»: среднее за 0,5 с, а если за это время событий не было — последнее присланное значение.
+  // Chrome шлёт событие ориентации только при сдвиге угла от 0,1° (находка задачи 5-04): у неподвижного телефона
+  // событий может не быть секундами, но последнее значение и есть нынешнее с точностью 0,1°.
+  function current(buf) {
+    var m = mean(buf, 500);
+    if (m) { m.staleMs = 0; return m; }
+    if (!buf.length) return null;
+    var s = buf[buf.length - 1];
+    return { n: 1, a: s.a, b: s.b, g: s.g, staleMs: Date.now() - s.t };
+  }
+
   function mark(label) {
-    var m = mean(abs, 500);
+    var m = current(abs);
     var src = 'deviceorientationabsolute';
-    if (!m) { m = mean(rel, 500); src = 'deviceorientation'; }
+    if (!m) { m = current(rel); src = 'deviceorientation'; }
     if (!m) {
-      console.warn('arLog: событий ориентации нет (за последние 0,5 с). Всего получено: абсолютных ' +
+      console.warn('arLog: событий ориентации ещё не было. Всего получено: абсолютных ' +
         counts.abs + ', обычных ' + counts.rel);
       return null;
     }
@@ -111,10 +122,17 @@
     var rec = {
       label: String(label || ('отметка ' + (marks.length + 1))), time: new Date().toISOString(), source: src, samples: m.n,
       alpha: r3(m.a), beta: r3(m.b), gamma: r3(m.g),
-      headingOld: r3(d.headingOld), headingAxis: r3(d.headingAxis), elevAxis: r3(d.elevAxis), roll: r3(d.roll)
+      headingOld: r3(d.headingOld), headingAxis: r3(d.headingAxis), elevAxis: r3(d.elevAxis), roll: r3(d.roll),
+      staleMs: m.staleMs   // > 0: событий за 0,5 с не было, взято последнее значение (возраст, мс)
     };
     var st = state();
-    if (st && st.arCameraAz != null) { rec.arCameraAz = st.arCameraAz; rec.arCorrection = st.arCorrection; }
+    if (st && st.arCameraAz != null) {
+      rec.arCameraAz = st.arCameraAz; rec.arCameraEl = st.arCameraEl; rec.arCorrection = st.arCorrection;
+      rec.feed = st.feed; rec.camera = st.camera;
+    }
+    if (st && st.targets) rec.targets = st.targets;          // где сайт считает Солнце, Луну и ориентир сейчас
+    if (st && st.landmark) rec.landmark = st.landmark;
+    if (st && st.landmarkFix) rec.landmarkFix = st.landmarkFix;
     marks.push(rec);
     table();
     return rec;
@@ -190,11 +208,25 @@
       focusedId: window.SatContactAr ? window.SatContactAr.getFocusedId() : null,
       drawCalls: tap.calls
     };
-    var m = mean(abs, 500);
+    var m = current(abs), msrc = 'absolute';
+    if (!m) { m = current(rel); msrc = 'relative'; }
     if (m) {
       var d = derive(m.a, m.b, m.g);
-      out.sensor = { alpha: r3(m.a), beta: r3(m.b), gamma: r3(m.g), headingAxis: r3(d.headingAxis), elevAxis: r3(d.elevAxis), roll: r3(d.roll) };
+      out.sensor = { source: msrc, alpha: r3(m.a), beta: r3(m.b), gamma: r3(m.g), headingAxis: r3(d.headingAxis),
+                     elevAxis: r3(d.elevAxis), roll: r3(d.roll), staleMs: m.staleMs };
     }
+    // Цели калибровки, как их сейчас считает сайт (v32: Солнце, Луна; с 5-06 — ориентир)
+    try {
+      var A = window.SatContactAr;
+      if (A && A.getCalibTargets) {
+        out.targets = A.getCalibTargets().map(function (t) {
+          return { id: t.id, azimuth: r3(t.azimuth), elevation: r3(t.elevation), available: t.available,
+                   distance: t.distance != null ? Math.round(t.distance) : undefined, block: t.block || undefined };
+        });
+      }
+      if (A && A.getLandmark) out.landmark = A.getLandmark();
+      if (A && A.getLandmarkFix) out.landmarkFix = A.getLandmarkFix();
+    } catch (err) { out.targetsError = String(err); }
     if (tap.last && tap.last.matrix && Date.now() - tap.last.time < 2000) {
       var mm = tap.last.matrix;
       var az = norm360(Math.atan2(-mm[6], -mm[7]) * RAD);
@@ -207,6 +239,15 @@
       if (out.sensor) {
         // поправка AR = калибровка + магнитное склонение (их сумма; по отдельности снаружи не видны)
         out.arCorrection = r3(norm180(az - out.sensor.headingAxis));
+      }
+      // Где цель относительно центра кадра AR: Δ = цель − ось камеры по матрице AR. Если центр кадра (прицел)
+      // наведён на Солнце, Δаз и Δэл — ошибка картинки AR в этом направлении.
+      if (out.targets) {
+        out.targets.forEach(function (t) {
+          if (t.azimuth == null) return;
+          t.dAz = r3(norm180(t.azimuth - out.arCameraAz));
+          if (t.elevation != null) t.dEl = r3(t.elevation - out.arCameraEl);
+        });
       }
     } else {
       out.note = 'AR сейчас не рисует (панель калибровки или AR закрыт): матрицы кадра нет';
@@ -362,7 +403,7 @@
   installTap();
 
   /* ---------- кнопки на экране телефона (адрес с ?arlog=1 или arLog.panel()) ---------- */
-  var panelEl = null, statusEl = null, markBtn = null;
+  var panelEl = null, statusEl = null, markBtn = null, liveEl = null;
   var manualMarks = 0;   // только нажатия кнопки «Отметка»; записи «Зафиксировать» номер не занимают
 
   function stamp() {
@@ -378,7 +419,7 @@
     panelEl = document.createElement('div');
     panelEl.id = 'arLogPanel';
     panelEl.style.cssText = 'position:fixed;left:6px;top:15%;z-index:99998;display:flex;flex-direction:column;gap:5px;' +
-      'max-width:124px;font:12px sans-serif';
+      'max-width:150px;font:12px sans-serif';
     function btn(text, fn) {
       var b = document.createElement('button');
       b.type = 'button';
@@ -395,7 +436,8 @@
       manualMarks++;
       say('Отметка ' + manualMarks + ': курс 1.2 ' + m.headingOld.toFixed(1) + '°, по оси ' + m.headingAxis.toFixed(1) +
         '°, высота ' + m.elevAxis.toFixed(1) + '°, наклон ' + m.roll.toFixed(1) + '°' +
-        (m.arCorrection != null ? ', поправка AR ' + m.arCorrection.toFixed(2) + '°' : ''));
+        (m.arCorrection != null ? ', поправка AR ' + m.arCorrection.toFixed(2) + '°' : '') +
+        (m.staleMs > 2000 ? ' (телефон неподвижен: взято последнее значение)' : ''));
       markBtn.textContent = 'Отметка ' + (manualMarks + 1);
     });
     btn('Снимок', function () {
@@ -416,8 +458,38 @@
     statusEl.style.cssText = 'padding:4px 6px;border-radius:6px;background:rgba(0,0,0,0.55);color:#9effa0;font:11px monospace';
     statusEl.textContent = 'журнал датчиков включён';
     panelEl.appendChild(statusEl);
+    // Живая строка: наклон, высота и курс оси камеры сейчас; после калибровки — поправка AR и где Солнце, Луна и
+    // ориентир относительно центра кадра. Обновляется сама, отметку не записывает.
+    liveEl = document.createElement('div');
+    liveEl.id = 'arLogLive';
+    liveEl.style.cssText = 'padding:4px 6px;border-radius:6px;background:rgba(0,0,0,0.55);color:#fff;font:11px monospace;' +
+      'white-space:pre-line';
+    panelEl.appendChild(liveEl);
     document.body.appendChild(panelEl);
+    setInterval(updateLive, 300);
+    updateLive();
     return 'панель показана';
+  }
+
+  var TARGET_NAMES = { sun: 'Солнце', moon: 'Луна', landmark: 'Ориентир' };
+  function f1(v) { return (v < 0 ? '−' : '') + Math.abs(v).toFixed(1); }
+
+  function updateLive() {
+    if (!liveEl) return;
+    var st;
+    try { st = state(); } catch (err) { liveEl.textContent = 'ошибка: ' + err; return; }
+    var s = st.sensor;
+    if (!s) { liveEl.textContent = 'датчики ещё не прислали углов'; return; }
+    var lines = ['наклон ' + f1(s.roll) + '°', 'высота ' + f1(s.elevAxis) + '°', 'курс ' + s.headingAxis.toFixed(1) + '°'];
+    if (s.staleMs > 2000) lines.push('(углы не менялись ' + Math.round(s.staleMs / 1000) + ' с)');
+    if (st.arCorrection != null) {
+      lines.push('поправка AR ' + f1(st.arCorrection) + '°');
+      (st.targets || []).forEach(function (t) {
+        if (t.dAz == null || (t.id !== 'landmark' && !t.available)) return;
+        lines.push((TARGET_NAMES[t.id] || t.id) + ': Δаз ' + f1(t.dAz) + '°' + (t.id !== 'landmark' && t.dEl != null ? ' Δэл ' + f1(t.dEl) + '°' : ''));
+      });
+    }
+    liveEl.textContent = lines.join('\n');
   }
 
   if (wantPanel) {
