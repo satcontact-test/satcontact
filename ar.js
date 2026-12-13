@@ -16,6 +16,26 @@
   // Угол обзора камеры по длинной стороне кадра, пока настоящий неизвестен: середина между камерами
   // с фокусом 24 и 28 мм в пересчёте (71,6° и 63,4°). Фокус в пикселях считает ar-render.js (computeFocalPx).
   const DEFAULT_FOV_LONG_DEG = 67.5;
+  // Угол обзора, известный для камеры (источник — поле source: самокалибровка, данные телефона и т. п.), хранится в
+  // браузере телефона отдельно от версий сайта, в двух копиях (раздел «Угол обзора камеры» ниже). Ключ камеры — её
+  // метка и размер кадра потока (длинная × короткая сторона). Нет записи — DEFAULT_FOV_LONG_DEG.
+  const FOV_STORE_KEY = 'satcontact_ar_fov';          // localStorage: постоянный, без версии сайта
+  const FOV_STORE_FORMAT = 1;                         // версия формата записи (не сайта)
+  const FOV_IDB_NAME = 'satcontact-camera';           // своя база IndexedDB (не база плиток карты)
+  const FOV_IDB_STORE = 'fov';
+  const FOV_IDB_RECORD = 'cameras';
+  const FOV_MIN_DEG = 30;               // угол вне этих пределов — ошибка: не записывается и не читается
+  const FOV_MAX_DEG = 130;
+  // Камера. Chrome на Android по facingMode 'environment' открывает заднюю камеру с наибольшим номером (так он строит
+  // список камер), а главная задняя по правилам Android — с наименьшим (CDD 2.2.7.2: «primary rear-facing camera is the
+  // rear-facing camera with the lowest camera ID»). Номер — в метке камеры: «camera N, facing back» (Chrome; до 2025 года
+  // «camera2 N, …»), «Camera N, Facing back, Orientation 90» (Firefox). Метки другого вида — выбор не трогается.
+  const BACK_CAMERA_LABEL_RE = /^camera2?\s*(\d+),\s*facing back(?:,\s*orientation\s*\d+)?$/i;
+  const CAMERA_STORE_KEY = 'satcontact_ar_camera';   // главная задняя камера прошлого входа: { deviceId, label }
+  // Лупа на время калибровки: ступени увеличения. Зум самой камеры — не больше CAMERA_ZOOM_MAX (на Samsung с 3× телефон
+  // может переключить объектив, и центр кадра сдвинется), остальное — увеличение картинки на экране вокруг центра.
+  const MAGNIFIER_STEPS = [1, 2, 4];
+  const CAMERA_ZOOM_MAX = 2;
   const CELESTIAL_ELEVATION_THRESHOLD = 1;
   const CELESTIAL_AVAILABILITY_INTERVAL_MS = 10000;
   const ABSOLUTE_FEED_WAIT_MS = 3000;   // сколько ждать углов от ленты с компасом, прежде чем взять обычную
@@ -43,6 +63,7 @@
   let elCalibLandmarkRow, elCalibLandmarkInfo, elCalibLandmarkWarn, elCalibLandmarkEdit, elCalibLandmarkSteer;
   let elRecalibBtn;
   let elArGpsIndicator, elArGpsCoords, elArGpsSrc, elArGpsAge, elArGpsNetBtn;
+  let magnifierButtons = [];        // кнопка лупы в панели калибровки
 
   /* ====== Состояние ====== */
   let active = false;
@@ -59,6 +80,13 @@
   let initialNoradIdToName = {};
   let showAllActive = false;
   let cameraStream = null;
+
+  /* ====== Камера: выбор, угол обзора, лупа ====== */
+  let cameraInfo = null;            // какая камера открыта и почему (для журнала: getCamera)
+  let fovStore = null;              // хранение углов камер: обе копии, общий документ, что восстановлено (loadFovStore)
+  let magnifier = 1;                // ступень лупы
+  // Зум камеры: есть ли он, исходное значение (вид «1×»), предел, последнее запрошенное; screen — увеличение на экране
+  let zoomState = { supported: false, base: 1, max: 1, requested: 1, screen: 1 };
 
   /* ====== Сенсоры ====== */
   // feed — какая лента ориентации даёт углы: 'absolute' (с компасом), 'relative' (обычная) или null (углов ещё нет)
@@ -358,34 +386,654 @@
     return hasCamera && hasOrientation && isMobile;
   }
 
-  async function startCamera(session) {
+  function stopStream(stream) {
+    if (stream && stream.getTracks) stream.getTracks().forEach(function (t) { t.stop(); });
+  }
+
+  function videoTrack(stream) {
+    var tracks = stream && stream.getVideoTracks ? stream.getVideoTracks() : null;
+    return tracks && tracks.length ? tracks[0] : null;
+  }
+
+  function trackSettings(track) {
+    try { return (track && typeof track.getSettings === 'function' && track.getSettings()) || {}; } catch (e) { return {}; }
+  }
+
+  function trackCapabilities(track) {
+    try { return (track && typeof track.getCapabilities === 'function' && track.getCapabilities()) || {}; } catch (e) { return {}; }
+  }
+
+  function videoConstraints(extra) {
+    return Object.assign({ width: { ideal: 1280 }, height: { ideal: 720 } }, extra);
+  }
+
+  /** Поток камеры или null, если не открылась (причина — в консоли). */
+  function openVideo(extra) {
+    return navigator.mediaDevices.getUserMedia({ video: videoConstraints(extra), audio: false }).catch(function (e) {
+      console.warn('ar.js: camera open error', e);
+      return null;
+    });
+  }
+
+  /** Номер задней камеры из метки («camera 0, facing back» → 0) или null, если метка другого вида. */
+  function backCameraNumber(label) {
+    var m = BACK_CAMERA_LABEL_RE.exec(String(label || '').trim());
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  /**
+   * Главная задняя камера среди устройств enumerateDevices: наименьший номер в метке «camera N, facing back».
+   * → { device: { label, n, deviceId } | null, candidates: [{ label, n, deviceId }], reason — словами }.
+   */
+  function pickPrimaryBackCamera(devices) {
+    var res = { device: null, candidates: [], reason: '' };
+    if (!devices) { res.reason = 'браузер не даёт список камер — камера браузера оставлена'; return res; }
+    var cams = devices.filter(function (d) { return d && d.kind === 'videoinput'; });
+    if (!cams.length) { res.reason = 'список камер пуст — камера браузера оставлена'; return res; }
+    if (cams.every(function (d) { return !d.label; })) {
+      res.reason = 'метки камер не видны — камера браузера оставлена';
+      return res;
+    }
+    cams.forEach(function (d) {
+      var n = backCameraNumber(d.label);
+      if (n != null) res.candidates.push({ label: d.label, n: n, deviceId: d.deviceId });
+    });
+    if (!res.candidates.length) { res.reason = 'метки камер незнакомого вида — камера браузера оставлена'; return res; }
+    res.candidates.sort(function (a, b) { return a.n - b.n; });
+    res.device = res.candidates[0];
+    res.reason = res.candidates.length > 1
+      ? 'главная задняя камера — с наименьшим номером в метке (правила Android, CDD 2.2.7.2)'
+      : 'задняя камера одна';
+    return res;
+  }
+
+  function listCameras() {
+    var md = navigator.mediaDevices;
+    if (!md || typeof md.enumerateDevices !== 'function') return Promise.resolve(null);
+    return Promise.resolve().then(function () { return md.enumerateDevices(); }).catch(function (e) {
+      console.warn('ar.js: enumerateDevices error', e);
+      return null;
+    });
+  }
+
+  function readJsonStore(key) {
     try {
-      var stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false
-      });
-      if (session !== arSession || !active) {
-        // из AR вышли, пока браузер спрашивал о камере: поток этому входу уже не нужен
-        stream.getTracks().forEach(function (t) { t.stop(); });
-        return;
+      var raw = window.localStorage ? window.localStorage.getItem(key) : null;
+      var o = raw ? JSON.parse(raw) : null;
+      return (o && typeof o === 'object') ? o : null;
+    } catch (e) { return null; }   // хранилища нет или запись испорчена
+  }
+
+  function writeJsonStore(key, value) {
+    try {
+      if (!window.localStorage) return false;
+      if (value == null) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch (e) {
+      console.warn('ar.js: storage error', e);
+      return false;
+    }
+  }
+
+  /**
+   * Открыть камеру AR — одна функция для AR и для калибровки камеры (задача 5-11): своего выбора камеры и своих настроек
+   * потока у вызывающих нет, поэтому угол меряется у той же камеры, что открывает AR. Первый запрос идёт синхронно, в
+   * том же вызове (у AR — прямо в нажатии «НАВЕСТИСЬ»): задняя камера, а главная камера прошлого входа — пожеланием
+   * (ideal): если её номер устройства устарел, браузер возьмёт заднюю сам. Когда метки камер видны (разрешение есть),
+   * открыта не главная задняя (pickPrimaryBackCamera) — открывается она (deviceId exact; не открылась — снова камера
+   * браузера). Метки незнакомого вида — выбор не трогается. Размер потока — 1280×720 «как пожелание»; зум камеры — 1.
+   * isCurrent() — нужен ли ещё поток (у AR — тот же вход): нет — поток закрывается, ответ null.
+   * → Promise<{ stream, info } | null>; info — что открыто и почему (getCamera().choice). Поток закрывает вызвавший.
+   */
+  async function openArCamera(isCurrent) {
+    var alive = typeof isCurrent === 'function' ? isCurrent : function () { return true; };
+    var info = { rule: 'главная задняя — наименьший номер в метке «camera N, facing back»', firstLabel: '', choice: null,
+      reason: '', candidates: [], reopened: false, zoomAtOpen: null, zoomSetTo1: false };
+    var saved = readJsonStore(CAMERA_STORE_KEY);
+    var first = { facingMode: 'environment' };
+    if (saved && typeof saved.deviceId === 'string' && saved.deviceId) first.deviceId = { ideal: saved.deviceId };
+    var stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(first), audio: false });
+    if (!alive()) { stopStream(stream); return null; }
+    info.firstLabel = (videoTrack(stream) || {}).label || '';
+    var pick = pickPrimaryBackCamera(await listCameras());
+    if (!alive()) { stopStream(stream); return null; }
+    info.reason = pick.reason;
+    info.candidates = pick.candidates.map(function (c) { return c.label; });
+    if (pick.device) {
+      info.choice = pick.device.label;
+      var curId = trackSettings(videoTrack(stream)).deviceId;
+      var same = (curId && curId === pick.device.deviceId) || (!curId && info.firstLabel === pick.device.label);
+      if (!same) {
+        // две камеры сразу телефон может не открыть: сначала закрыть нынешнюю
+        stopStream(stream);
+        var better = await openVideo({ deviceId: { exact: pick.device.deviceId } });
+        if (!better) {
+          info.reason += '; главная не открылась — снова камера браузера';
+          better = await openVideo(first);
+        } else {
+          info.reopened = true;
+        }
+        if (!alive()) { stopStream(better); return null; }
+        if (!better) throw new Error('камера не открылась повторно');
+        stream = better;
       }
-      cameraStream = stream;
+      if (pick.device.deviceId) writeJsonStore(CAMERA_STORE_KEY, { deviceId: pick.device.deviceId, label: pick.device.label });
+    }
+    // зум 1: угол обзора камеры и его запись — при обычном виде, без увеличения
+    var track = videoTrack(stream), st = trackSettings(track), cap = trackCapabilities(track);
+    info.zoomAtOpen = st.zoom > 0 ? st.zoom : null;
+    if (st.zoom > 0 && st.zoom !== 1 && cap.zoom && cap.zoom.min <= 1 && cap.zoom.max >= 1 && typeof track.applyConstraints === 'function') {
+      try {
+        await track.applyConstraints({ advanced: [{ zoom: 1 }] });
+        info.zoomSetTo1 = true;
+      } catch (e) {
+        console.warn('ar.js: camera zoom 1 error', e);
+      }
+      if (!alive()) { stopStream(stream); return null; }
+    }
+    return { stream: stream, info: info };
+  }
+
+  /** Ключ камеры потока: метка и размер кадра (длинная × короткая) — по кадру видео video, без него — по настройке дорожки. */
+  function streamCameraKey(stream, video) {
+    var t = videoTrack(stream);
+    if (!t) return null;
+    var st = trackSettings(t);
+    var w = video && video.videoWidth > 0 ? video.videoWidth : st.width;
+    var h = video && video.videoHeight > 0 ? video.videoHeight : st.height;
+    return cameraFovKey(t.label || '', w, h);
+  }
+
+  /** Камера AR этого входа: openArCamera; из AR вышли, пока она открывалась, — поток закрыт. */
+  async function startCamera(session) {
+    cameraInfo = null;
+    var alive = function () { return session === arSession && active; };
+    try {
+      var res = await openArCamera(alive);
+      if (!res) return;
+      cameraInfo = res.info;
+      cameraStream = res.stream;
       elVideo.srcObject = cameraStream;
       await elVideo.play();
+      if (alive()) onCameraReady();
     } catch (e) {
-      if (session !== arSession || !active) return;
+      if (!alive()) return;
       console.error('ar.js: camera error', e);
       showFallback();
     }
-    if (session === arSession && active && calibState === 'calibrating') updateCalibButtons();
+    if (alive() && calibState === 'calibrating') updateCalibButtons();
+  }
+
+  /** Камера работает: её метка, настройки и возможности — в cameraInfo; зум камеры — для лупы. */
+  function onCameraReady() {
+    var track = videoTrack(cameraStream);
+    var st = trackSettings(track);
+    var cap = trackCapabilities(track);
+    if (cameraInfo) {
+      cameraInfo.label = (track && track.label) || '';
+      cameraInfo.settings = { width: st.width, height: st.height, frameRate: st.frameRate, zoom: st.zoom,
+        facingMode: st.facingMode };
+      cameraInfo.capabilities = {
+        zoom: cap.zoom ? { min: cap.zoom.min, max: cap.zoom.max, step: cap.zoom.step } : null,
+        torch: cap.torch === true,
+        focusDistance: cap.focusDistance ? { min: cap.focusDistance.min, max: cap.focusDistance.max } : null,
+        focusMode: cap.focusMode || null,
+        width: cap.width ? cap.width.max : null,
+        height: cap.height ? cap.height.max : null
+      };
+    }
+    var base = st.zoom > 0 ? st.zoom : 1;
+    zoomState = {
+      supported: !!(cap.zoom && cap.zoom.max > base && track && typeof track.applyConstraints === 'function'),
+      base: base, max: cap.zoom && cap.zoom.max > 0 ? cap.zoom.max : base, requested: base, screen: 1
+    };
+    setMagnifier(1);
   }
 
   function stopCamera() {
     if (cameraStream) {
-      cameraStream.getTracks().forEach(function (t) { t.stop(); });
+      stopStream(cameraStream);
       cameraStream = null;
     }
-    if (elVideo) elVideo.srcObject = null;
+    if (elVideo) {
+      elVideo.srcObject = null;
+      elVideo.style.transform = '';
+    }
+    zoomState = { supported: false, base: 1, max: 1, requested: 1, screen: 1 };
+  }
+
+  /* ==========================================================================
+     Угол обзора камеры: сохранённый для этой камеры (поле source — откуда он) или обычный DEFAULT_FOV_LONG_DEG.
+     Хранение — отдельно от версий сайта (слово владельца: «чтобы обновление программы углы не затёрло»):
+     - ключ постоянный, без версии сайта и без CACHE_VERSION; запись — документ
+       { format: FOV_STORE_FORMAT, cameras: { "<метка камеры>|<длинная>x<короткая>": { fov, source, at, … } } };
+       будущая версия кода читает старый формат и переводит его, а не стирает;
+     - две копии: localStorage (FOV_STORE_KEY) и своя база IndexedDB (FOV_IDB_NAME, не база плиток карты); при входе
+       в AR читаются обе, недостающая восстанавливается из другой, отставшая — дописывается;
+     - стирается запись только явным сбросом (forget); испорченная копия или копия нового формата не применяется и не
+       трогается — о ней сказано в getCamera().fovStore и в консоли.
+     Вход для записи угла (самокалибровка 5-11, данные телефона): window.SatContactCamera — в конце файла.
+     ========================================================================== */
+  function streamSize() {
+    return { w: elVideo ? elVideo.videoWidth : 0, h: elVideo ? elVideo.videoHeight : 0 };
+  }
+
+  function cameraLabel() {
+    var t = videoTrack(cameraStream);
+    return (t && t.label) || '';
+  }
+
+  /** Ключ угла камеры: метка камеры и размер кадра потока (длинная × короткая); null — размера нет. */
+  function cameraFovKey(label, streamW, streamH) {
+    if (!(streamW > 0 && streamH > 0)) return null;
+    return (label || 'камера') + '|' + Math.max(streamW, streamH) + 'x' + Math.min(streamW, streamH);
+  }
+
+  /** Ключ камеры, что сейчас в AR; null — кадра ещё нет. */
+  function fovKey() {
+    var s = streamSize();
+    return cameraFovKey(cameraLabel(), s.w, s.h);
+  }
+
+  function emptyFovDoc() {
+    return { format: FOV_STORE_FORMAT, cameras: {} };
+  }
+
+  function cloneJson(o) {
+    return JSON.parse(JSON.stringify(o));
+  }
+
+  /** Годная запись угла: объект с углом-числом в пределах FOV_MIN_DEG…FOV_MAX_DEG (строка «75» — не число). */
+  function validFovEntry(e) {
+    return !!(e && typeof e === 'object' && typeof e.fov === 'number' && isFinite(e.fov) &&
+      e.fov >= FOV_MIN_DEG && e.fov <= FOV_MAX_DEG);
+  }
+
+  /**
+   * Разбор копии (строка из localStorage или объект из IndexedDB) → { status, doc, error, format, converted }:
+   * 'ok' — документ понятен (doc); 'missing' — записи нет; 'corrupt' — испорчена; 'newer' — формат новее этой версии.
+   */
+  function parseFovDoc(raw) {
+    if (raw == null) return { status: 'missing', doc: null };
+    var o = raw;
+    if (typeof raw === 'string') {
+      try { o = JSON.parse(raw); } catch (e) { return { status: 'corrupt', doc: null, error: 'не JSON' }; }
+    }
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return { status: 'corrupt', doc: null, error: 'не объект' };
+    if (o.format === undefined) {
+      // вид до формата 1 (ветка до уточнения 5): словарь «ключ → { fov, … }» — переводится
+      var cams = {};
+      var keys = Object.keys(o);
+      for (var i = 0; i < keys.length; i++) {
+        if (!o[keys[i]] || typeof o[keys[i]] !== 'object') return { status: 'corrupt', doc: null, error: 'без поля format и не словарь камер' };
+        cams[keys[i]] = o[keys[i]];
+      }
+      return { status: 'ok', doc: { format: FOV_STORE_FORMAT, cameras: cams }, converted: true };
+    }
+    if (typeof o.format !== 'number' || !isFinite(o.format) || o.format < 1) {
+      return { status: 'corrupt', doc: null, error: 'поле format: ' + String(o.format) };
+    }
+    if (o.format > FOV_STORE_FORMAT) return { status: 'newer', doc: null, format: o.format };
+    if (!o.cameras || typeof o.cameras !== 'object' || Array.isArray(o.cameras)) {
+      return { status: 'corrupt', doc: null, error: 'нет словаря cameras' };
+    }
+    return { status: 'ok', doc: { format: FOV_STORE_FORMAT, cameras: Object.assign({}, o.cameras) } };
+  }
+
+  /** Какая из двух записей камеры новее: по полю at (время ISO); запись без него старше любой с ним. */
+  function laterFovEntry(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    var ta = typeof a.at === 'string' ? a.at : '', tb = typeof b.at === 'string' ? b.at : '';
+    return tb > ta ? b : a;
+  }
+
+  /**
+   * Общий документ — только годные записи: у каждой камеры — более новая из годных. Негодная запись (угол вне пределов,
+   * не число) не побеждает годную ни при каком времени и в общий документ не идёт: её копия хранит её как была
+   * (st.keep, fovCopyTarget), состояние хранения и консоль о ней говорят (noteFovCopy).
+   */
+  function mergeFovDocs(docs) {
+    var out = emptyFovDoc();
+    docs.forEach(function (d) {
+      if (!d) return;
+      Object.keys(d.cameras).forEach(function (k) {
+        var e = d.cameras[k];
+        if (validFovEntry(e)) out.cameras[k] = laterFovEntry(out.cameras[k], e);
+      });
+    });
+    return out;
+  }
+
+  /** Негодные записи камер понятной копии → { ключ: запись } — сами записи, как лежат. */
+  function invalidFovEntries(copy) {
+    var out = {};
+    var cams = copy && copy.status === 'ok' && copy.doc ? copy.doc.cameras : {};
+    Object.keys(cams).forEach(function (k) { if (!validFovEntry(cams[k])) out[k] = cams[k]; });
+    return out;
+  }
+
+  /**
+   * Что лежит в копии which ('local' | 'idb') после записи: годные записи общего документа и негодные записи самой копии
+   * (st.keep[which]) как были — код их не стирает и годной записью не заменяет; заменяет или стирает негодную запись
+   * только явная запись угла этой камеры или сброс (writeFovCopies).
+   */
+  function fovCopyTarget(st, which) {
+    var cams = cloneJson(st.doc.cameras);
+    var keep = st.keep[which];
+    Object.keys(keep).forEach(function (k) { cams[k] = keep[k]; });
+    return { format: FOV_STORE_FORMAT, cameras: cams };
+  }
+
+  /** Негодная запись для журнала: «угол 500», «угол "abc"», «запись null». */
+  function describeFovEntry(e) {
+    var isObj = !!(e && typeof e === 'object');
+    var v = isObj ? e.fov : e, s;
+    try { s = JSON.stringify(v); } catch (err) { s = undefined; }
+    return (isObj ? 'угол ' : 'запись ') + (s === undefined ? String(v) : s);
+  }
+
+  /** Документ одной строкой с ключами по порядку — чтобы сравнить две копии. */
+  function canonicalFovJson(doc) {
+    if (!doc) return '';
+    var keys = Object.keys(doc.cameras).sort();
+    return JSON.stringify([doc.format, keys.map(function (k) { return [k, doc.cameras[k]]; })]);
+  }
+
+  function readLocalFovCopy() {
+    try {
+      if (!window.localStorage) return { status: 'unavailable', doc: null };
+      return parseFovDoc(window.localStorage.getItem(FOV_STORE_KEY));
+    } catch (e) {
+      return { status: 'unavailable', doc: null, error: String(e) };
+    }
+  }
+
+  function writeLocalFovCopy(doc) {
+    try {
+      window.localStorage.setItem(FOV_STORE_KEY, JSON.stringify(doc));
+      return true;
+    } catch (e) {
+      console.warn('ar.js: camera FOV store (localStorage) write error', e);
+      return false;
+    }
+  }
+
+  /** База IndexedDB угла камер (открывается на одну операцию) или null — её нет или не открылась. */
+  function openFovDb() {
+    return new Promise(function (resolve) {
+      var idb = window.indexedDB;
+      if (!idb || typeof idb.open !== 'function') { resolve(null); return; }
+      var req;
+      try { req = idb.open(FOV_IDB_NAME, 1); } catch (e) { resolve(null); return; }
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains(FOV_IDB_STORE)) db.createObjectStore(FOV_IDB_STORE);
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { resolve(null); };
+      req.onblocked = function () { resolve(null); };
+    });
+  }
+
+  function readIdbFovCopy() {
+    return openFovDb().then(function (db) {
+      if (!db) return { status: 'unavailable', doc: null };
+      return new Promise(function (resolve) {
+        try {
+          var rq = db.transaction(FOV_IDB_STORE, 'readonly').objectStore(FOV_IDB_STORE).get(FOV_IDB_RECORD);
+          rq.onsuccess = function () { resolve(parseFovDoc(rq.result === undefined ? null : rq.result)); };
+          rq.onerror = function () { resolve({ status: 'unavailable', doc: null, error: 'ошибка чтения' }); };
+        } catch (e) {
+          resolve({ status: 'unavailable', doc: null, error: String(e) });
+        }
+      }).then(function (r) {
+        try { db.close(); } catch (e) { /* уже закрыта */ }
+        return r;
+      });
+    });
+  }
+
+  function writeIdbFovCopy(doc) {
+    return openFovDb().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(FOV_IDB_STORE, 'readwrite');
+          tx.objectStore(FOV_IDB_STORE).put(cloneJson(doc), FOV_IDB_RECORD);
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { resolve(false); };
+          tx.onabort = function () { resolve(false); };
+        } catch (e) {
+          resolve(false);
+        }
+      }).then(function (ok) {
+        try { db.close(); } catch (e) { /* уже закрыта */ }
+        if (!ok) console.warn('ar.js: camera FOV store (IndexedDB) write error');
+        return ok;
+      });
+    });
+  }
+
+  function noteFovCopy(st, name, copy, keep) {
+    if (copy.status === 'corrupt') {
+      st.problems.push(name + ': запись испорчена (' + copy.error + ') — не применена и не тронута');
+      console.warn('ar.js: camera FOV store: ' + name + ' copy is corrupt (' + copy.error + ') — kept, not applied');
+    } else if (copy.status === 'newer') {
+      st.problems.push(name + ': запись новее этой версии сайта (формат ' + copy.format + ') — не применена и не тронута');
+      console.warn('ar.js: camera FOV store: ' + name + ' copy has newer format ' + copy.format + ' — kept, not applied');
+    } else if (copy.converted) {
+      st.problems.push(name + ': запись без поля format переведена в формат ' + FOV_STORE_FORMAT);
+    }
+    // негодные записи камер в понятной копии: не применяются и не стираются — о них сказано
+    Object.keys(keep || {}).forEach(function (k) {
+      var what = describeFovEntry(keep[k]);
+      st.problems.push(name + ': у камеры «' + k + '» негодная запись (' + what + ') — не применена и не тронута');
+      console.warn('ar.js: camera FOV store: ' + name + ' has an invalid entry for «' + k + '» (' + what + ') — kept, not applied');
+    });
+  }
+
+  /** Копию можно писать: она понятна или её нет. Испорченную, новую по формату и недоступную код не трогает. */
+  function fovCopyWritable(copy) {
+    return copy.status === 'ok' || copy.status === 'missing';
+  }
+
+  /**
+   * Записать общий документ в обе копии (те, что можно писать); негодные записи каждой копии остаются как были. Явное
+   * действие по камерам explicitKeys — запись угла (action 'запись') или сброс ('сброс') — заменяет или стирает и их,
+   * в обеих копиях; об этом — в состоянии хранения. → { local, idb }: 'записана' | 'ошибка' | 'не тронута'.
+   */
+  function writeFovCopies(st, explicitKeys, action) {
+    var res = { local: 'не тронута', idb: 'не тронута' };
+    var dropped = { local: [], idb: [] };
+    (explicitKeys || []).forEach(function (k) {
+      ['local', 'idb'].forEach(function (w) {
+        if (Object.prototype.hasOwnProperty.call(st.keep[w], k)) { delete st.keep[w][k]; dropped[w].push(k); }
+      });
+    });
+    function noteDropped(name, w) {
+      dropped[w].forEach(function (k) {
+        st.problems.push(name + ': негодная запись камеры «' + k + '» ' + (action === 'сброс' ? 'стёрта сбросом' : 'заменена новым углом'));
+      });
+    }
+    if (fovCopyWritable(st.local)) {
+      var ldoc = fovCopyTarget(st, 'local');
+      res.local = writeLocalFovCopy(ldoc) ? 'записана' : 'ошибка';
+      if (res.local === 'записана') { st.local = { status: 'ok', doc: ldoc }; noteDropped('localStorage', 'local'); }
+    }
+    var idbJob = Promise.resolve();
+    if (fovCopyWritable(st.idb)) {
+      var idoc = fovCopyTarget(st, 'idb');
+      idbJob = writeIdbFovCopy(idoc).then(function (ok) {
+        res.idb = ok ? 'записана' : 'ошибка';
+        if (ok) { st.idb = { status: 'ok', doc: idoc }; noteDropped('IndexedDB', 'idb'); }
+      });
+    }
+    return idbJob.then(function () { return res; });
+  }
+
+  /**
+   * Прочитать обе копии угла камер: localStorage — сразу (угол действует с первого кадра), IndexedDB — следом; затем
+   * свести их (у каждой камеры — более новая из годных записей) и дописать недостающую или отставшую копию; негодные
+   * записи копий остаются в них как были. → состояние хранения.
+   */
+  function loadFovStore() {
+    var local = readLocalFovCopy();
+    // keep — негодные записи каждой копии: лежат в ней как были (fovCopyTarget), пока их не заменит явное действие;
+    // explicit — углы, записанные (set), пока шло чтение копий
+    var st = { doc: mergeFovDocs([local.status === 'ok' ? local.doc : null]), local: local,
+      idb: { status: 'reading', doc: null }, keep: { local: invalidFovEntries(local), idb: {} }, explicit: {},
+      restored: [], problems: [], ready: null };
+    noteFovCopy(st, 'localStorage', local, st.keep.local);
+    fovStore = st;
+    st.ready = readIdbFovCopy().then(function (idb) {
+      st.idb = idb;
+      st.keep.idb = invalidFovEntries(idb);
+      noteFovCopy(st, 'IndexedDB', idb, st.keep.idb);
+      st.doc = mergeFovDocs([st.doc, local.status === 'ok' ? local.doc : null, idb.status === 'ok' ? idb.doc : null]);
+      // угол, записанный, пока шло чтение, — последнее слово для своей камеры: время записи в копии (часы телефона
+      // могли идти иначе) его не перебивает
+      Object.keys(st.explicit).forEach(function (k) { st.doc.cameras[k] = st.explicit[k]; });
+      st.explicit = null;
+      var jobs = [];
+      var copies = [['localStorage', 'local'], ['IndexedDB', 'idb']];
+      copies.forEach(function (c) {
+        var copy = st[c[1]];
+        if (!fovCopyWritable(copy)) return;
+        var doc = fovCopyTarget(st, c[1]);
+        var hasData = Object.keys(doc.cameras).length > 0;
+        var stale = copy.status === 'ok' && (copy.converted || canonicalFovJson(copy.doc) !== canonicalFovJson(doc));
+        if (!(hasData && (copy.status === 'missing' || stale))) return;
+        var restoring = copy.status === 'missing';
+        jobs.push((c[1] === 'local' ? Promise.resolve(writeLocalFovCopy(doc)) : writeIdbFovCopy(doc)).then(function (ok) {
+          if (!ok) { st.problems.push(c[0] + ': не записалась'); return; }
+          st[c[1]] = { status: 'ok', doc: doc };
+          st.restored.push(c[0] + (restoring ? ': восстановлена из другой копии' : ': дописана до общей'));
+        }));
+      });
+      return Promise.all(jobs).then(function () { return st; });
+    }, function (e) {
+      st.idb = { status: 'unavailable', doc: null, error: String(e) };
+      st.explicit = null;
+      return st;
+    });
+    return st;
+  }
+
+  function fovStoreState() {
+    return fovStore || loadFovStore();
+  }
+
+  /** Сохранённый угол этой камеры, если он годен: { fov, source, at, … } или null. */
+  function storedFov() {
+    var k = fovKey();
+    var e = k && fovStore ? fovStore.doc.cameras[k] : null;
+    return validFovEntry(e) ? e : null;
+  }
+
+  /** Угол обзора по длинной стороне кадра потока, которым сейчас считаются метки и линии. */
+  function currentFovLongDeg() {
+    var u = storedFov();
+    return u ? u.fov : DEFAULT_FOV_LONG_DEG;
+  }
+
+  /**
+   * Записать угол обзора камеры (обе копии). key — ключ камеры (cameraFovKey); fov — угол по длинной стороне кадра
+   * потока, FOV_MIN_DEG…FOV_MAX_DEG; source — откуда угол: 'auto' (самокалибровка), 'exif', 'webxr', 'user' и т. п.;
+   * extra — что ещё сохранить (разброс, число замеров). Угол действует сразу; копии пишутся, когда прочитаны обе.
+   * → Promise<{ ok, key, entry, copies: { local, idb } } | { ok: false, reason }>.
+   */
+  function setCameraFov(key, fov, source, extra) {
+    if (!key || typeof key !== 'string') return Promise.resolve({ ok: false, key: key || null, reason: 'нет ключа камеры' });
+    if (!(typeof fov === 'number' && fov >= FOV_MIN_DEG && fov <= FOV_MAX_DEG)) {
+      return Promise.resolve({ ok: false, key: key, reason: 'угол вне ' + FOV_MIN_DEG + '…' + FOV_MAX_DEG + '°' });
+    }
+    var st = fovStoreState();
+    var entry = Object.assign({}, extra && typeof extra === 'object' ? extra : {},
+      { fov: Math.round(fov * 100) / 100, source: String(source || 'unknown'), at: new Date().toISOString() });
+    st.doc.cameras[key] = entry;
+    if (st.explicit) st.explicit[key] = entry;
+    return st.ready.then(function () {
+      // явная запись — последнее слово для этой камеры, какое бы время ни стояло в копиях; в обеих копиях — новая
+      // запись (и вместо негодной, если была)
+      st.doc.cameras[key] = entry;
+      return writeFovCopies(st, [key], 'запись').then(function (copies) {
+        return { ok: true, key: key, entry: cloneJson(entry), copies: copies };
+      });
+    });
+  }
+
+  /**
+   * Стереть угол камеры — только по явному действию человека (сброс): из общего документа и из обеих копий, и годную, и
+   * негодную запись. → Promise<{ ok, key, removed, copies }>.
+   */
+  function forgetCameraFov(key) {
+    var st = fovStoreState();
+    return st.ready.then(function () {
+      var has = function (m) { return Object.prototype.hasOwnProperty.call(m, key); };
+      if (!key || !(has(st.doc.cameras) || has(st.keep.local) || has(st.keep.idb))) return { ok: true, key: key || null, removed: false };
+      delete st.doc.cameras[key];
+      return writeFovCopies(st, [key], 'сброс').then(function (copies) { return { ok: true, key: key, removed: true, copies: copies }; });
+    });
+  }
+
+  /** Состояние хранения для журнала: копии, что восстановлено, что не так. */
+  function fovStoreStatus() {
+    var st = fovStore;
+    if (!st) return null;
+    return { format: FOV_STORE_FORMAT, local: st.local.status, idb: st.idb.status, cameras: Object.keys(st.doc.cameras),
+      restored: st.restored.slice(), problems: st.problems.slice() };
+  }
+
+  /* ==========================================================================
+     Лупа на время калибровки: зум камеры (если он есть, до CAMERA_ZOOM_MAX) и увеличение картинки на экране вокруг
+     центра. Курс калибровки от лупы не зависит: центр кадра и датчики те же. Метки и линии, если они видны при лупе,
+     считаются с фокусом × увеличение (currentZoom).
+     ========================================================================== */
+  function setMagnifier(k) {
+    magnifier = MAGNIFIER_STEPS.indexOf(k) >= 0 ? k : 1;
+    var cam = 1;
+    if (zoomState.supported) cam = Math.max(1, Math.min(magnifier, CAMERA_ZOOM_MAX, zoomState.max / zoomState.base));
+    zoomState.screen = magnifier / cam;
+    setCameraZoom(zoomState.base * cam);
+    if (elVideo) elVideo.style.transform = zoomState.screen > 1 ? 'scale(' + zoomState.screen + ')' : '';
+    magnifierButtons.forEach(function (btn) {
+      btn.textContent = '🔍 ' + magnifier + '×';
+      btn.classList.toggle('active', magnifier > 1);
+    });
+  }
+
+  function setCameraZoom(z) {
+    if (!zoomState.supported) return;
+    var track = videoTrack(cameraStream);
+    if (!track || Math.abs(z - zoomState.requested) < 1e-6) return;
+    zoomState.requested = z;
+    var session = arSession;
+    Promise.resolve().then(function () { return track.applyConstraints({ advanced: [{ zoom: z }] }); }).catch(function (e) {
+      console.warn('ar.js: camera zoom error', e);
+      if (session !== arSession || !active) return;
+      // зум камеры не вышел — лупа дальше только увеличивает картинку на экране
+      zoomState.supported = false;
+      zoomState.requested = zoomState.base;
+      setMagnifier(magnifier);
+    });
+  }
+
+  /** Во сколько раз картинка на экране крупнее обычной: зум камеры (по настройкам дорожки) × увеличение на экране. */
+  function currentZoom() {
+    var cam = 1;
+    if (zoomState.supported) {
+      // настройка дорожки меняется, когда камера приняла зум: до того картинка ещё прежняя
+      var z = trackSettings(videoTrack(cameraStream)).zoom;
+      if (z > 0 && zoomState.base > 0) cam = z / zoomState.base;
+    }
+    return cam * (zoomState.screen || 1);
+  }
+
+  function onMagnifierClick() {
+    var i = MAGNIFIER_STEPS.indexOf(magnifier);
+    setMagnifier(MAGNIFIER_STEPS[(i + 1) % MAGNIFIER_STEPS.length]);
   }
 
   /* ==========================================================================
@@ -829,6 +1477,7 @@
 
     refreshOrientationMatrix();
     clearCelestialAvailTimer();
+    setMagnifier(1);                // после «Зафиксировать» вид обычный
     enterRendering();
   }
 
@@ -1112,6 +1761,7 @@
     calibState = 'calibrating';
     selectedCalibTarget = null;
     landmarkFix = null;
+    setMagnifier(1);
     updateCalibCrosshair();
     showCalibPanel(true);
     updateCalibTargetsAvailability();
@@ -1333,10 +1983,12 @@
         orientationMatrix: orientationMatrix,
         mode: state,
         focusedId: focusedNoradId,
-        // камера: угол обзора по длинной стороне кадра и размер кадра потока сейчас (0 — ещё неизвестен)
-        fovLongDeg: DEFAULT_FOV_LONG_DEG,
+        // камера: угол обзора по длинной стороне кадра (сохранённый для этой камеры или обычный) и размер кадра потока
+        // сейчас (0 — ещё неизвестен); zoom — во сколько раз картинка крупнее обычной (лупа)
+        fovLongDeg: currentFovLongDeg(),
         streamWidth: elVideo ? elVideo.videoWidth : 0,
         streamHeight: elVideo ? elVideo.videoHeight : 0,
+        zoom: currentZoom(),
         // набор AR: по месту спутника в нём выбирается цвет — один у метки и у линии
         noradIds: currentNoradIds,
         // метка ориентира после калибровки по нему: видно, легла ли она на предмет
@@ -1557,6 +2209,7 @@
     if (elCalibLandmarkEdit) elCalibLandmarkEdit.addEventListener('click', onLandmarkEditClick);
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.addEventListener('click', onLandmarkSteerClick);
     if (elArGpsNetBtn) elArGpsNetBtn.addEventListener('click', onArNetworkBtnClick);
+    magnifierButtons.forEach(function (btn) { btn.addEventListener('click', onMagnifierClick); });
   }
 
   function onLandmarkEditClick() { openPicker('pick'); }
@@ -1574,6 +2227,7 @@
     if (elCalibLandmarkEdit) elCalibLandmarkEdit.removeEventListener('click', onLandmarkEditClick);
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.removeEventListener('click', onLandmarkSteerClick);
     if (elArGpsNetBtn) elArGpsNetBtn.removeEventListener('click', onArNetworkBtnClick);
+    magnifierButtons.forEach(function (btn) { btn.removeEventListener('click', onMagnifierClick); });
   }
 
   /* ==========================================================================
@@ -1617,6 +2271,7 @@
     elArGpsSrc = document.getElementById('arGpsSrc');
     elArGpsAge = document.getElementById('arGpsAge');
     elArGpsNetBtn = document.getElementById('arGpsNetBtn');
+    magnifierButtons = [document.getElementById('arCalibZoomBtn')].filter(Boolean);
   }
 
   function startRendering() {
@@ -1672,6 +2327,11 @@
     lastLiveDeltaAt = 0;
     if (elCalibDelta) elCalibDelta.hidden = true;
     if (elCalibLandmarkRow) elCalibLandmarkRow.hidden = true;
+    // лупа прошлого входа не остаётся; углы камер читаются заново — обе копии (недостающая восстанавливается)
+    loadFovStore();
+    cameraInfo = null;
+    zoomState = { supported: false, base: 1, max: 1, requested: 1, screen: 1 };
+    setMagnifier(1);
 
     if (currentNoradIds.length === 1) {
       focusedNoradId = currentNoradIds[0];
@@ -1732,6 +2392,7 @@
     active = false;
     if (slowLoopId) { clearInterval(slowLoopId); slowLoopId = null; }
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    magnifier = 1;
     stopTrajectoryTimer();
     clearCelestialAvailTimer();
     if (arNetBtnFeedbackTimerId) { clearTimeout(arNetBtnFeedbackTimerId); arNetBtnFeedbackTimerId = null; }
@@ -1784,13 +2445,70 @@
     // только для чтения: выбранный ориентир (копия) и где после калибровки по нему рисуется его метка
     getLandmark: function () { return landmark ? JSON.parse(JSON.stringify(landmark)) : null; },
     getLandmarkFix: function () { return landmarkFix ? Object.assign({}, landmarkFix) : null; },
-    // только для чтения: модель камеры — угол обзора по длинной стороне кадра и размер кадра потока
+    // только для чтения: модель камеры — угол обзора по длинной стороне кадра (сохранённый для камеры или обычный) и
+    // откуда он (fovSource), размер кадра потока; какая камера открыта и почему (choice); лупа (zoom)
     getCamera: function () {
+      var u = storedFov();
+      var cz = 1;
+      if (zoomState.supported) {
+        var z = trackSettings(videoTrack(cameraStream)).zoom;
+        if (z > 0 && zoomState.base > 0) cz = z / zoomState.base;
+      }
       return {
-        fovLongDeg: DEFAULT_FOV_LONG_DEG,
+        fovLongDeg: currentFovLongDeg(),
+        fovDefaultDeg: DEFAULT_FOV_LONG_DEG,
+        fovSource: u ? (u.source || 'user') : 'default',
+        fovStored: u ? Object.assign({}, u) : null,
+        fovKey: fovKey(),
+        fovStore: fovStoreStatus(),
         streamWidth: elVideo ? elVideo.videoWidth : 0,
-        streamHeight: elVideo ? elVideo.videoHeight : 0
+        streamHeight: elVideo ? elVideo.videoHeight : 0,
+        label: cameraLabel(),
+        choice: cameraInfo ? JSON.parse(JSON.stringify(cameraInfo)) : null,
+        zoom: { magnifier: magnifier, camera: cz, screen: zoomState.screen || 1, total: currentZoom(),
+          cameraZoomSupported: zoomState.supported, cameraZoomMax: zoomState.max, cameraZoomLimit: CAMERA_ZOOM_MAX }
       };
+    }
+  };
+
+  /**
+   * Камера AR и угол её обзора — вход для модулей, которые угол находят (самокалибровка по видео и гироскопу — задача
+   * 5-11; данные телефона, если опыт их подтвердит). Своего выбора камеры и своего хранения у них нет: только этот вход.
+   *   open()                          — открыть камеру AR той же функцией, что AR (главная задняя, размер потока, зум 1)
+   *                                     → Promise<{ stream, info } | null>; поток закрывает вызвавший (track.stop());
+   *   keyFor(label, streamW, streamH) — ключ камеры: метка и размер кадра (длинная × короткая); null — размера нет;
+   *   keyOf(stream, video?)           — ключ камеры потока (по кадру видео, без него — по настройке дорожки);
+   *   currentKey()                    — ключ камеры, что сейчас в AR (null — кадра ещё нет);
+   *   fov.get(key)                    — годная запись угла камеры { fov, source, at, … } (копия) или null;
+   *   fov.set(key, fov, source, extra) — записать угол: fov — по длинной стороне кадра потока, 30…130°; source — откуда
+   *                                     ('auto', 'exif', 'webxr', 'user' …); extra — разброс, число замеров и т. п.;
+   *                                     заменяет запись камеры в обеих копиях, и негодную тоже
+   *                                     → Promise<{ ok, key, entry, copies } | { ok: false, reason }>;
+   *   fov.setForCurrentCamera(fov, source, extra) — то же для камеры, что сейчас в AR;
+   *   fov.forget(key)                 — стереть угол камеры (и негодную запись) в обеих копиях: только по явному сбросу
+   *                                     человеком → Promise;
+   *   fov.status()                    — копии (ok / missing / corrupt / newer / unavailable), что восстановлено, что не так;
+   *   fov.ready()                     — Promise: обе копии прочитаны и сведены.
+   * Угол применяется в AR, только если ключ открытой камеры равен ключу записи: Chrome дал другую камеру или другой
+   * размер потока — угол обычный (DEFAULT_FOV_LONG_DEG). Хранение — отдельно от версий сайта, две копии (раздел
+   * «Угол обзора камеры»).
+   */
+  window.SatContactCamera = {
+    open: function () { return openArCamera(); },
+    keyFor: cameraFovKey,
+    keyOf: streamCameraKey,
+    currentKey: function () { return fovKey(); },
+    fov: {
+      format: FOV_STORE_FORMAT,
+      get: function (key) {
+        var e = fovStoreState().doc.cameras[key];
+        return e ? cloneJson(e) : null;
+      },
+      set: setCameraFov,
+      setForCurrentCamera: function (fov, source, extra) { return setCameraFov(fovKey(), fov, source, extra); },
+      forget: forgetCameraFov,
+      status: function () { fovStoreState(); return fovStoreStatus(); },
+      ready: function () { return fovStoreState().ready.then(function () { return fovStoreStatus(); }); }
     }
   };
 })();
