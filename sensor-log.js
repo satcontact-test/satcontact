@@ -20,9 +20,6 @@
  *   arLog.save('имя.json')  — сохранить отметки, записи и сведения на ПК (POST /__save/, сервер serve.py);
  *   arLog.camera()          — опыт «Камера» (задача 5-10): дорожка камеры AR, список камер, снимок takePhoto() и
  *                              числа его EXIF (сам снимок не сохраняется) — отметка «camera-probe»;
- *   arLog.calibs()          — замеры угла камеры кнопкой «Замерить» в AR (задача 5-11): пока журнал открыт, каждый
- *                              замер идёт с записью (снимки, ориентации, время расчёта пар и кадров) и попадает сюда
- *                              сам; «Сохранить» кладёт их в файл (поле calibs);
  *   copy(arLog.json())      — то же в буфер обмена ПК (работает только в консоли DevTools).
  * Каждое нажатие «Зафиксировать» в AR записывается отметкой само (метка 'fix:<тело>').
  *
@@ -363,22 +360,8 @@
   }
 
   async function data() {
-    return { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state(), calibs: calibs };
+    return { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state() };
   }
-
-  // Замер угла камеры (задача 5-11): сайт отдаёт итог замера событием 'satcontact-fov-measure'; пока журнал открыт
-  // (?arlog=1 или arLog в консоли), замер идёт с записью — поток и ключ камеры, снимки (серые кадры 180×320, base64),
-  // ориентация каждого снимка и углы ленты по ходу, пары, время расчёта каждой пары и каждого кадра. «Сохранить» — в файл.
-  var calibs = [];
-  window.addEventListener('satcontact-fov-measure', function (e) {
-    var r = e && e.detail;
-    if (!r) return;
-    calibs.push({ time: new Date().toISOString(), result: r });
-    var what = r.ok && typeof r.fovLongDeg === 'number' ? 'угол ' + r.fovLongDeg.toFixed(2) + '°' : 'не удался (' + r.reason + ')';
-    say('замер угла ' + calibs.length + ' записан в журнал: ' + what + '; сохраните кнопкой «Сохранить»');
-    console.log('arLog: замер угла ' + calibs.length + ' — ' + what + ', снимков ' + (r.record ? r.record.stops.length : 0) +
-      ', пар ' + (r.pairs ? r.pairs.length : 0));
-  });
 
   // Сохранить файлом на самом телефоне (тестовый сайт в интернете: сервера serve.py нет)
   function download(name, body) {
@@ -665,28 +648,7 @@
   var TARGET_NAMES = { sun: 'Солнце', moon: 'Луна', landmark: 'Ориентир' };
   function f1(v) { return (v < 0 ? '−' : '') + Math.abs(v).toFixed(1); }
 
-  // Пока идёт замер угла (экран #arMeasure под шапкой сайта), панель журнала свёрнута и опущена ниже прицела — не
-  // закрывает подсказки замера; замер кончился — панель как была
-  var measureFold = null;
-  function foldForMeasure() {
-    if (!panelEl) return;
-    var m = document.getElementById('arMeasure');
-    var on = !!(m && !m.hidden);
-    if (on && !measureFold) {
-      measureFold = { top: panelEl.style.top, shown: [] };
-      Array.prototype.forEach.call(panelEl.children, function (c, i) {
-        if (i > 0 && c.style.display !== 'none') { measureFold.shown.push(c); c.style.display = 'none'; }
-      });
-      panelEl.style.top = 'calc(50% + 48px)';
-    } else if (!on && measureFold) {
-      measureFold.shown.forEach(function (c) { c.style.display = ''; });
-      panelEl.style.top = measureFold.top;
-      measureFold = null;
-    }
-  }
-
   function updateLive() {
-    foldForMeasure();
     if (!liveEl) return;
     var st;
     try { st = state(); } catch (err) { liveEl.textContent = 'ошибка: ' + err; return; }
@@ -712,8 +674,7 @@
     info: info, mark: mark, table: table, record: record, state: state, snap: snap, save: save, data: data, panel: panel,
     camera: cameraProbe, _parseJpegExif: parseJpegExif, _exifFov: exifFov,
     json: function () { return lastJson || JSON.stringify({ marks: marks, records: records }, null, 1); },
-    clear: function () { marks.length = 0; records.length = 0; calibs.length = 0; return 'очищено'; },
-    calibs: function () { return calibs; },
+    clear: function () { marks.length = 0; records.length = 0; return 'очищено'; },
     _derive: derive
   };
   console.log('arLog загружен. Команды: arLog.info(), arLog.mark("ровно"), arLog.record(10), arLog.state(), ' +
