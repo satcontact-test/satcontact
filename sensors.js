@@ -6,6 +6,8 @@
  * («обычная», гироскоп без компаса): идут ли, частоту, флаг absolute, курс оси камеры по каждой и разность
  * курсов; уход гироскопа в покое; Generic Sensor API; WebXR immersive-ar; частоту кадров страницы.
  * Итог — файл JSON на телефон. Место наблюдателя страница не спрашивает и в файл не пишет.
+ * Опыт «WebXR: удержание» (задача 5-22): держит ли ARCore курс при поворотах, рывках и со временем — отметки
+ * прицелом на один далёкий предмет; пишутся поза ARCore в каждом кадре, обе ленты и скорость поворота.
  *
  * Матрица — по соглашению AR (docs/ar.md, «Матрица ориентации»): R = Rz(α)·Rx(β)·Ry(γ) (устройство → мир),
  * хранится Rᵀ по строкам; ось камеры в мире = R·(0, 0, −1) = −(m6, m7, m8), курс — atan2(−m6, −m7).
@@ -18,7 +20,7 @@
 
   var FORMAT = 'satcontact-sensors';
   var FORMAT_VERSION = 1;
-  var PAGE_VERSION = '1';
+  var PAGE_VERSION = '2';   // 2 — опыт «WebXR: удержание» и скорость поворота (задача 5-22)
   var DEG = Math.PI / 180;
   var RAD = 180 / Math.PI;
 
@@ -473,8 +475,352 @@
     };
   }
 
+  /* ======================================================================================================
+     Опыт «WebXR: удержание» (задача 5-22) — запись и расчёт, без DOM
+     ====================================================================================================== */
+  /*
+   * Владелец держит прицел (центр панели поверх картинки WebXR) на одном и том же далёком предмете и жмёт
+   * «Отметка» — до и после обычных поворотов, рывков, взгляда в небо и просто со временем. У источника, который
+   * держит курс, курс на предмет от отметки к отметке не меняется. Источников три: ARCore (поза вида WebXR), лента
+   * без компаса и лента с компасом. Считаются только изменения от первой отметки: ни место, ни север не нужны.
+   * Определения и доводы порогов — tools/stage5/sensors-check/README.md, раздел «WebXR: удержание».
+   */
+  var HOLD = {
+    markWindowMs: 300,   // значение отметки — медиана по кадрам за 0,3 с до нажатия: само нажатие толкает телефон
+    timeEveryS: 30,      // шаг «со временем»: отметка раз в полминуты
+    projEvery: 300,      // матрица проекции пишется в первых 5 кадрах с положением, затем в каждом 300-м
+    gapMs: 250           // пропуск положения: кадров с положением не было дольше 0,25 с
+  };
+  /* Шаги опыта: подсказка на экране и вид отметки, которой шаг кончается. Последний шаг повторяется до конца. */
+  var HOLD_STEPS = [
+    { id: 'base1', kind: 'base', hint: 'Наведите прицел на далёкий предмет и нажмите «Отметка».' },
+    { id: 'base2', kind: 'base', hint: 'Отведите телефон чуть в сторону, снова наведите на предмет — «Отметка».' },
+    { id: 'base3', kind: 'base', hint: 'Ещё раз: отведите, наведите на предмет — «Отметка».' },
+    { id: 'turn1', kind: 'turn', hint: 'Плавно поверните телефон влево на четверть оборота и вернитесь к предмету — «Отметка».' },
+    { id: 'turn2', kind: 'turn', hint: 'Плавно поверните вправо на четверть оборота и вернитесь к предмету — «Отметка».' },
+    { id: 'turn3', kind: 'turn', hint: 'Плавно обернитесь назад и вернитесь к предмету — «Отметка».' },
+    { id: 'jerk1', kind: 'jerk', hint: 'Резко крутаните телефон влево-вправо и вернитесь к предмету — «Отметка».' },
+    { id: 'jerk2', kind: 'jerk', hint: 'Резко обернитесь всем телом, как при входе с балкона, и вернитесь к предмету — «Отметка».' },
+    { id: 'jerk3', kind: 'jerk', hint: 'Ещё раз резко крутаните телефон и вернитесь к предмету — «Отметка».' },
+    { id: 'sky1', kind: 'sky', hint: 'Поднимите телефон в небо — в кадре только небо — на 5 секунд, вернитесь к предмету — «Отметка».' },
+    { id: 'sky2', kind: 'sky', hint: 'Ещё раз: 5 секунд только небо, вернитесь к предмету — «Отметка».' },
+    { id: 'time', kind: 'time', hint: 'Держите телефон в руке как обычно. Раз в полминуты наводите на предмет — «Отметка».' }
+  ];
+
+  /**
+   * Запись опыта. opts: plannedMs, t0 (мс, шкала performance.now()), startedAt (ISO), steps (по умолчанию HOLD_STEPS).
+   * Времена в методах — на шкале t0; в записи — мс от начала опыта.
+   */
+  function HoldRun(opts) {
+    this.plannedMs = opts.plannedMs;
+    this.t0 = opts.t0;
+    this.at = opts.startedAt || null;
+    this.steps = opts.steps || HOLD_STEPS;
+    this.rec = { t: [], has: [], emu: [], q: [], p: [] };              // кадры WebXR
+    this.rot = { t: [], a: [], b: [], g: [], empty: 0, intervalMs: null };   // devicemotion.rotationRate, °/с
+    this.resets = [];            // события reset опорного пространства
+    this.marks = [];             // отметки: {n, tMs, frame, step, kind, cancelled}
+    this.proj = [];              // матрицы проекции вида
+    this.projCount = 0;
+    this.poseFrames = 0;
+    this.stepIndex = 0;          // шаг, подсказка которого сейчас на экране
+    this.cross = null;           // где прицел на панели: {nx, ny} в долях −1…1 от центра
+    this.endMs = null;
+    this.endedBy = null;
+  }
+  /** Кадр WebXR: pose — XRViewerPose или null (положения нет). Возвращает 'ok' | 'emulated' | 'none'. */
+  HoldRun.prototype.frame = function (tAbs, pose, view, viewport) {
+    var r = this.rec;
+    r.t.push(round(tAbs - this.t0, 1));
+    r.has.push(pose ? 1 : 0);
+    r.emu.push(pose && pose.emulatedPosition ? 1 : 0);
+    if (!pose) { r.q.push(null); r.p.push(null); return 'none'; }
+    var o = pose.transform.orientation, p = pose.transform.position;
+    r.q.push([round(o.x, 5), round(o.y, 5), round(o.z, 5), round(o.w, 5)]);
+    r.p.push([round(p.x, 4), round(p.y, 4), round(p.z, 4)]);
+    this.poseFrames++;
+    if (view) this.projection(view, viewport);
+    return pose.emulatedPosition ? 'emulated' : 'ok';
+  };
+  /** Матрица проекции вида (её Chrome берёт у ARCore): по ней — угол вида и луч прицела. */
+  HoldRun.prototype.projection = function (view, viewport) {
+    var m = view.projectionMatrix;
+    if (!m || m.length < 16 || !(m[0] > 0) || !(m[5] > 0)) return;
+    this.projCount++;
+    if (this.projCount > 5 && this.projCount % HOLD.projEvery) return;
+    this.proj.push({ frame: this.rec.t.length - 1, viewport: viewport ? [viewport.width, viewport.height] : null,
+      m: Array.prototype.slice.call(m, 0, 16).map(function (v) { return round(v, 6); }) });
+  };
+  /** Сброс слежения (событие reset опорного пространства); transform — сдвиг системы координат, если браузер его дал. */
+  HoldRun.prototype.reset = function (tAbs, transform) {
+    var e = { tMs: round(tAbs - this.t0, 1), frame: this.rec.t.length - 1 };
+    if (transform && transform.orientation && transform.position) {
+      var o = transform.orientation, p = transform.position;
+      e.q = [round(o.x, 5), round(o.y, 5), round(o.z, 5), round(o.w, 5)];
+      e.p = [round(p.x, 4), round(p.y, 4), round(p.z, 4)];
+    }
+    this.resets.push(e);
+  };
+  /** Скорость поворота (devicemotion.rotationRate: alpha, beta, gamma — вокруг осей x, y, z телефона, °/с). */
+  HoldRun.prototype.rotation = function (tAbs, rate, intervalMs) {
+    var t = tAbs - this.t0, m = this.rot;
+    if (!(t >= 0)) return false;
+    if (!rate || rate.alpha == null || rate.beta == null || rate.gamma == null) { m.empty++; return false; }
+    m.t.push(round(t, 1)); m.a.push(round(+rate.alpha, 2)); m.b.push(round(+rate.beta, 2)); m.g.push(round(+rate.gamma, 2));
+    if (m.intervalMs == null && typeof intervalMs === 'number' && isFinite(intervalMs)) m.intervalMs = round(intervalMs, 2);
+    return true;
+  };
+  /** Отметка: прицел на предмете. Получает номер, время, последний записанный кадр и вид шага, что был на экране. */
+  HoldRun.prototype.mark = function (tAbs) {
+    var st = this.steps[this.stepIndex];
+    var mk = { n: this.marks.length + 1, tMs: round(tAbs - this.t0, 1), frame: this.rec.t.length - 1,
+      step: st.id, kind: st.kind, cancelled: false };
+    this.marks.push(mk);
+    if (this.stepIndex < this.steps.length - 1) this.stepIndex++;
+    return mk;
+  };
+  /** Отменить последнюю неотменённую отметку: она остаётся в записи с пометкой, шаг возвращается к ней. */
+  HoldRun.prototype.undo = function () {
+    for (var i = this.marks.length - 1; i >= 0; i--) {
+      var mk = this.marks[i];
+      if (mk.cancelled) continue;
+      mk.cancelled = true;
+      for (var k = 0; k < this.steps.length; k++) if (this.steps[k].id === mk.step) this.stepIndex = k;
+      return mk;
+    }
+    return null;
+  };
+  HoldRun.prototype.count = function () {
+    var n = 0;
+    for (var i = 0; i < this.marks.length; i++) if (!this.marks[i].cancelled) n++;
+    return n;
+  };
+  /** Время последней неотменённой отметки, мс от начала опыта (0 — отметок ещё нет). */
+  HoldRun.prototype.lastMarkMs = function () {
+    for (var i = this.marks.length - 1; i >= 0; i--) if (!this.marks[i].cancelled) return this.marks[i].tMs;
+    return 0;
+  };
+  HoldRun.prototype.finish = function (tAbs, endedBy) {
+    this.endMs = round(tAbs - this.t0, 1);
+    this.endedBy = endedBy || null;
+  };
+
+  /**
+   * Запись опыта для файла. feedSession — замер с лентами этого опыта: с ним в запись ложится и итог (summary);
+   * итог считается по лентам в том виде, в каком они уйдут в файл, — разбор на ПК видит те же числа.
+   */
+  function holdRecord(run, feedSession) {
+    var h = {
+      kind: 'hold', at: run.at, plannedS: round(run.plannedMs / 1000, 1), endMs: run.endMs, endedBy: run.endedBy,
+      frames: run.rec.t.length, cross: run.cross || { nx: 0, ny: 0 },
+      steps: run.steps.map(function (s) { return { id: s.id, kind: s.kind }; }),
+      marks: run.marks, resets: run.resets, proj: run.proj, rec: run.rec, rot: run.rot
+    };
+    if (feedSession) h.summary = holdSummary(h, { abs: compactLog(feedSession.abs), rel: compactLog(feedSession.rel) });
+    return h;
+  }
+
+  /** Первый индекс возрастающего ряда, где значение больше x (или длина ряда). */
+  function firstAfter(arr, x) {
+    var lo = 0, hi = arr.length;
+    while (lo < hi) { var mid = (lo + hi) >> 1; if (arr[mid] > x) hi = mid; else lo = mid + 1; }
+    return lo;
+  }
+  /** Поворот вектора v кватернионом q = [x, y, z, w] (у позы вида: оси вида → опорное пространство WebXR). */
+  function quatRotate(q, v) {
+    var l = Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) || 1;
+    var x = q[0] / l, y = q[1] / l, z = q[2] / l, w = q[3] / l;
+    var tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
+    return [v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx)];
+  }
+  /**
+   * Луч прицела в осях вида (x вправо, y вверх, −z вперёд): точка панели (nx, ny) в долях −1…1 от центра по матрице
+   * проекции m (по столбцам): x = (nx + m8) / m0, y = (ny + m9) / m5, z = −1. Матрицы нет — ось вида −z.
+   */
+  function crossRay(m, cross) {
+    if (!m) return [0, 0, -1];
+    var x = ((cross && cross.nx) || 0) + m[8], y = ((cross && cross.ny) || 0) + m[9];
+    x /= m[0]; y /= m[5];
+    var l = Math.sqrt(x * x + y * y + 1);
+    return [x / l, y / l, -1 / l];
+  }
+  /**
+   * Курс и высота луча прицела по позе WebXR. Опорное пространство local: y — вверх (по отвесу), нуль курса — ось −z,
+   * курс растёт к оси +x (по часовой стрелке, если смотреть сверху, — как у компаса). Сам нуль произволен.
+   */
+  function xrAim(q, ray) {
+    var d = quatRotate(q, ray);
+    return { az: wrap360(Math.atan2(d[0], -d[2]) * RAD), el: Math.asin(Math.max(-1, Math.min(1, d[1]))) * RAD };
+  }
+  /** Значение ленты в момент t: её последнее событие не позже t; до первого события — значение на начало замера. */
+  function feedAt(log, t) {
+    var i = firstAfter(log.t, t) - 1;
+    if (i >= 0) return eventPose(log.a[i], log.b[i], log.g[i]);
+    return log.seed ? eventPose(log.seed.a, log.seed.b, log.seed.g) : null;
+  }
+  /** Углы ряда — к первому значению без перехода через ±180° (359° и 1° — соседи). */
+  function nearFirst(vals) { return vals.map(function (v) { return vals[0] + wrap180(v - vals[0]); }); }
+  /** Наибольшая скорость поворота (модуль rotationRate, °/с) среди событий позже fromMs и не позже toMs. */
+  function maxRotation(rot, fromMs, toMs) {
+    var best = null;
+    for (var i = firstAfter(rot.t, fromMs); i < rot.t.length && rot.t[i] <= toMs; i++) {
+      var w = Math.sqrt(rot.a[i] * rot.a[i] + rot.b[i] * rot.b[i] + rot.g[i] * rot.g[i]);
+      if (best === null || w > best) best = w;
+    }
+    return best;
+  }
+  /**
+   * Значение отметки в момент tMs: медианы по кадрам окна (позже tMs − markWindowMs и не позже tMs). По ARCore —
+   * курс и высота луча прицела и положение телефона (только кадры с положением); по лентам — курс оси камеры
+   * (значение ленты в моменты тех же кадров). steady — размах курса ARCore в окне: держали ли телефон неподвижно.
+   */
+  function holdMarkValue(h, feeds, tMs, ray) {
+    var r = h.rec, i0 = firstAfter(r.t, tMs - HOLD.markWindowMs), i1 = firstAfter(r.t, tMs);
+    var az = [], el = [], px = [], py = [], pz = [], times = [];
+    for (var i = i0; i < i1; i++) {
+      times.push(r.t[i]);
+      if (!r.has[i] || !r.q[i]) continue;
+      var a = xrAim(r.q[i], ray);
+      az.push(a.az); el.push(a.el);
+      if (r.p[i]) { px.push(r.p[i][0]); py.push(r.p[i][1]); pz.push(r.p[i][2]); }
+    }
+    if (!times.length) times.push(tMs);
+    var out = { frames: i1 - i0, poseFrames: az.length, xr: null, xrEl: null, pos: null, steady: null, abs: null, rel: null };
+    if (az.length) {
+      var u = nearFirst(az);
+      out.xr = wrap360(median(u));
+      out.xrEl = median(el);
+      out.steady = Math.max.apply(null, u) - Math.min.apply(null, u);
+      if (px.length) out.pos = [median(px), median(py), median(pz)];
+    }
+    ['abs', 'rel'].forEach(function (f) {
+      var log = feeds && feeds[f], c = [];
+      if (!log || !log.t) return;
+      for (var k = 0; k < times.length; k++) { var pose = feedAt(log, times[k]); if (pose) c.push(pose.course); }
+      if (c.length) out[f] = wrap360(median(nearFirst(c)));
+    });
+    return out;
+  }
+  /** Наклон прямой МНК по точкам [минуты, градусы], °/мин; меньше двух точек или нулевой размах времени — null. */
+  function slopeOf(pts) {
+    var n = pts.length, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    if (n < 2) return null;
+    for (var i = 0; i < n; i++) { sx += pts[i][0]; sy += pts[i][1]; sxx += pts[i][0] * pts[i][0]; sxy += pts[i][0] * pts[i][1]; }
+    var den = n * sxx - sx * sx;
+    return den > 1e-12 ? (n * sxy - sx * sy) / den : null;
+  }
+
+  /**
+   * Итог опыта по записи h (holdRecord) и лентам feeds = {abs, rel} (FeedLog или то же из файла).
+   * Отметки: изменение курса на предмет от опорной (первой неотменённой с положением ARCore) — dXr, dRel, dAbs,
+   * градусы, «+» — курс по источнику вырос (метка, привязанная к этому источнику, уехала бы от предмета влево).
+   * Между соседними отметками: наибольшая скорость поворота, кадры без положения, сбросы. Сдвиг телефона от опорной
+   * отметки, метры: lateral — вправо поперёк линии на предмет, along — к предмету, up — вверх.
+   */
+  function holdSummary(h, feeds) {
+    var r = h.rec, n = r.t.length, i;
+    var s = {
+      frames: n, durationS: n ? round(r.t[n - 1] / 1000, 1) : 0,
+      fps: n > 1 && r.t[n - 1] > r.t[0] ? round((n - 1) / ((r.t[n - 1] - r.t[0]) / 1000), 1) : null
+    };
+    // кадры без положения; пропуск — от последнего кадра с положением до следующего кадра с положением
+    var lost = 0, emu = 0, gaps = 0, longest = 0, runStart = -1;
+    for (i = 0; i <= n; i++) {
+      var has = i < n && !!r.has[i];
+      if (i < n && !has) { lost++; if (runStart < 0) runStart = i; }
+      if (i < n && r.emu[i]) emu++;
+      if ((has || i === n) && runStart >= 0) {
+        var gFrom = runStart > 0 ? r.t[runStart - 1] : r.t[runStart], gTo = i < n ? r.t[i] : r.t[n - 1];
+        if (gTo - gFrom > HOLD.gapMs) gaps++;
+        if (gTo - gFrom > longest) longest = gTo - gFrom;
+        runStart = -1;
+      }
+    }
+    s.noPose = { frames: lost, gaps: gaps, longestS: round(longest / 1000, 2) };
+    s.emulated = emu;
+    s.resets = (h.resets || []).length;
+    var m = h.proj && h.proj.length ? h.proj[0].m : null;
+    s.projection = m ? {
+      fovHorizontalDeg: round((Math.atan((m[8] + 1) / m[0]) - Math.atan((m[8] - 1) / m[0])) * RAD, 2),
+      fovVerticalDeg: round((Math.atan((m[9] + 1) / m[5]) - Math.atan((m[9] - 1) / m[5])) * RAD, 2),
+      viewport: h.proj[0].viewport, samples: h.proj.length
+    } : null;
+    var ray = crossRay(m, h.cross);
+    var rot = h.rot, rn = rot.t.length, top = rn ? maxRotation(rot, -Infinity, Infinity) : null;
+    s.rotation = {
+      events: rn, emptyEvents: rot.empty,
+      rateHz: rn > 1 && rot.t[rn - 1] > rot.t[0] ? round((rn - 1) / ((rot.t[rn - 1] - rot.t[0]) / 1000), 1) : null,
+      maxDegS: top == null ? null : round(top, 1)
+    };
+
+    var valid = (h.marks || []).filter(function (mk) { return !mk.cancelled; });
+    var vals = valid.map(function (mk) { return holdMarkValue(h, feeds, mk.tMs, ray); });
+    var refI = 0;
+    for (i = 0; i < vals.length; i++) if (vals[i].xr != null) { refI = i; break; }
+    var ref = vals.length ? vals[refI] : null;
+    var change = function (v, key) { return v[key] != null && ref[key] != null ? round(wrap180(v[key] - ref[key]), 3) : null; };
+    var prevT = 0;
+    s.marks = valid.map(function (mk, k) {
+      var v = vals[k], lostHere = 0, resetsHere = 0, j;
+      for (j = firstAfter(r.t, prevT); j < n && r.t[j] <= mk.tMs; j++) if (!r.has[j]) lostHere++;
+      for (j = 0; j < (h.resets || []).length; j++) if (h.resets[j].tMs > prevT && h.resets[j].tMs <= mk.tMs) resetsHere++;
+      var top2 = maxRotation(rot, prevT, mk.tMs);
+      var row = {
+        n: mk.n, kind: mk.kind, step: mk.step, tS: round(mk.tMs / 1000, 2), pose: v.xr != null,
+        dXr: change(v, 'xr'), dRel: change(v, 'rel'), dAbs: change(v, 'abs'),
+        dEl: v.xrEl != null && ref.xrEl != null ? round(v.xrEl - ref.xrEl, 3) : null,
+        steadyDeg: v.steady != null ? round(v.steady, 3) : null,
+        sinceS: round((mk.tMs - prevT) / 1000, 2),
+        maxRotDegS: top2 == null ? null : round(top2, 1),
+        noPoseFrames: lostHere, resets: resetsHere, shiftM: null
+      };
+      if (v.pos && ref.pos && ref.xr != null) {
+        var A = ref.xr * DEG, dx = v.pos[0] - ref.pos[0], dy = v.pos[1] - ref.pos[1], dz = v.pos[2] - ref.pos[2];
+        row.shiftM = { lateral: round(dx * Math.cos(A) + dz * Math.sin(A), 3), along: round(dx * Math.sin(A) - dz * Math.cos(A), 3), up: round(dy, 3) };
+      }
+      prevT = mk.tMs;
+      return row;
+    });
+    s.validMarks = valid.length;
+    s.cancelledMarks = (h.marks || []).length - valid.length;
+    s.refMark = valid.length ? valid[refI].n : null;
+
+    // по видам шагов: размах изменения от опорной отметки и наибольшее изменение за шаг (от предыдущей отметки)
+    s.byKind = {};
+    s.trend = {};
+    s.timeTrend = {};
+    ['dXr', 'dRel', 'dAbs'].forEach(function (key) {
+      var prevV = null, pts = [], firstTime = -1;
+      s.marks.forEach(function (mk) {
+        var v = mk[key];
+        if (v == null) return;
+        var kd = s.byKind[mk.kind] = s.byKind[mk.kind] || {};
+        var e = kd[key] = kd[key] || { n: 0, min: v, max: v, stepMax: null };
+        e.n++;
+        if (v < e.min) e.min = v;
+        if (v > e.max) e.max = v;
+        if (prevV != null) {
+          var d = round(wrap180(v - prevV), 3);
+          if (e.stepMax == null || Math.abs(d) > Math.abs(e.stepMax)) e.stepMax = d;
+        }
+        prevV = v;
+        if (mk.kind === 'time' && firstTime < 0) firstTime = pts.length;
+        pts.push([mk.tS / 60, v]);
+      });
+      var all = slopeOf(pts);
+      s.trend[key] = all == null ? null : round(all, 3);
+      // «со временем»: отметки шага time и одна перед ними
+      var calm = firstTime < 0 ? null : slopeOf(pts.slice(Math.max(0, firstTime - 1)));
+      s.timeTrend[key] = calm == null ? null : round(calm, 3);
+    });
+    return s;
+  }
+
   var Core = {
     FORMAT: FORMAT, FORMAT_VERSION: FORMAT_VERSION, PAGE_VERSION: PAGE_VERSION, LIMITS: LIMITS,
+    HOLD: HOLD, HOLD_STEPS: HOLD_STEPS, HoldRun: HoldRun, holdRecord: holdRecord, holdSummary: holdSummary,
+    holdMarkValue: holdMarkValue, quatRotate: quatRotate, crossRay: crossRay, xrAim: xrAim, feedAt: feedAt,
+    maxRotation: maxRotation,
     wrap360: wrap360, wrap180: wrap180, orientationMatrix: orientationMatrix, cameraAxis: cameraAxis,
     yawDiff: yawDiff, courseDiff: courseDiff, eventPose: eventPose,
     FeedLog: FeedLog, Session: Session,
@@ -502,19 +848,25 @@
   var PREP_S = intParam('prep', 10, 0, 60);
   var XR_S = intParam('xrs', 30, 6, 120);
   var XR_ROOM_S = Math.round(XR_S / 3);
+  // длительность опыта «WebXR: удержание»: кнопками 3–5 мин; ?holds=20 — для проверки страницы на ПК
+  var HOLD_S = intParam('holds', 0, 5, 600);
   var MOBILE = /Android|iPhone|iPad|Mobi/i.test(navigator.userAgent);
   // встроенный браузер приложения (WebView: мессенджер и т. п.) — файл там обычно не скачивается
   var WEBVIEW = /; wv\)/.test(navigator.userAgent);
 
   var state = {
     sensorsOn: false, startedPerf: null,
-    permission: { api: null, absolute: null, relative: null },
+    permission: { api: null, absolute: null, relative: null, motion: null },
     absSupported: 'ondeviceorientationabsolute' in window,
     live: { abs: newLive(), rel: newLive() },
+    motion: { count: 0, empty: 0, recent: [], last: null },   // devicemotion: скорость поворота
     tests: [], run: null, busy: null,
     sink: null,          // замер, в который сейчас пишутся события лент (Session) или null
+    rotSink: null,       // опыт, в который сейчас пишется скорость поворота (HoldRun) или null
     xrSession: null, xrCancel: null,
-    generic: null, xr: { support: null, experiments: [] },
+    hold: null,          // идущий опыт «WebXR: удержание»: {run, pose, flashUntil, confirmUntil, down, byButton}
+    holdSeconds: HOLD_S || 300,
+    generic: null, xr: { support: null, experiments: [], holds: [] },
     frames: { perSecond: [], count: 0, secStart: 0 },
     device: null, site: null,
     wake: null, wakeInfo: null,
@@ -553,6 +905,17 @@
   }
   function onAbs(e) { onFeed('abs', e); }
   function onRel(e) { onFeed('rel', e); }
+  /** devicemotion: скорость поворота телефона (rotationRate, °/с) — по ней видно рывки. */
+  function onMotion(e) {
+    var mo = state.motion, rr = e.rotationRate;
+    var t = eventTime(e);
+    if (state.rotSink) state.rotSink.rotation(t, rr, e.interval);
+    if (!rr || rr.alpha == null || rr.beta == null || rr.gamma == null) { mo.empty++; return; }
+    mo.count++;
+    mo.recent.push(t);
+    while (mo.recent.length && mo.recent[0] < t - 2000) mo.recent.shift();
+    mo.last = { t: t, w: Math.sqrt(rr.alpha * rr.alpha + rr.beta * rr.beta + rr.gamma * rr.gamma) };
+  }
 
   async function askPermission(DOE, absolute) {
     try { return String(await DOE.requestPermission(absolute)); } catch (e) { return 'ошибка: ' + e.name + ' — ' + e.message; }
@@ -567,15 +930,32 @@
     // честно покажет, что событий нет
     if (state.absSupported) window.addEventListener('deviceorientationabsolute', onAbs);
     window.addEventListener('deviceorientation', onRel);
+    window.addEventListener('devicemotion', onMotion);
     var p = state.permission;
     var DOE = window.DeviceOrientationEvent;
-    if (!DOE) p.api = 'нет DeviceOrientationEvent';
-    else if (typeof DOE.requestPermission !== 'function') p.api = 'запрос не нужен';
+    // Разрешение на devicemotion (в Chrome для Android вызов есть с версии 152 — по таблице MDN) спрашивается тем же
+    // нажатием, сразу за запросом лент и до первого ожидания; события идут и без него, ответ пишется в файл
+    var DME = window.DeviceMotionEvent;
+    var askMotion = function () {
+      if (!DME) { p.motion = 'нет DeviceMotionEvent'; return null; }
+      if (typeof DME.requestPermission !== 'function') { p.motion = 'запрос не нужен'; return null; }
+      try {
+        return Promise.resolve(DME.requestPermission()).then(String, function (e) { return 'ошибка: ' + e.name + ' — ' + e.message; });
+      } catch (e) {
+        return Promise.resolve('ошибка: ' + e.name + ' — ' + e.message);
+      }
+    };
+    var motionAsk = null;
+    if (!DOE) { p.api = 'нет DeviceOrientationEvent'; motionAsk = askMotion(); }
+    else if (typeof DOE.requestPermission !== 'function') { p.api = 'запрос не нужен'; motionAsk = askMotion(); }
     else {
       p.api = 'есть';
-      p.absolute = await askPermission(DOE, true);
+      var absAsk = askPermission(DOE, true);
+      motionAsk = askMotion();
+      p.absolute = await absAsk;
       if (p.absolute !== 'granted') p.relative = await askPermission(DOE, false);
     }
+    if (motionAsk) p.motion = await motionAsk;
     state.startedPerf = performance.now();
     state.unsaved = true;
     $('btnStart').disabled = true;
@@ -652,6 +1032,15 @@
       setText('dCam', '—'); setText('dYaw', '—');
     }
     setText('feedsNote', feedsNote(now, going, pa, pr));
+    setText('mRate', motionWord(now));
+  }
+  function motionWord(now) {
+    var mo = state.motion;
+    if (!state.sensorsOn) return '—';
+    if (!mo.last) return now - state.startedPerf < 3000 ? 'ждём…' : (mo.empty ? 'нет: события пустые (' + mo.empty + ')' : 'нет: событий нет');
+    var n = 0;
+    for (var i = 0; i < mo.recent.length; i++) if (mo.recent[i] >= now - 2000) n++;
+    return 'идёт, ' + num(n / 2, 0) + ' в секунду, сейчас ' + num(mo.last.w, 0) + ' °/с';
   }
 
   function feedsNote(now, going, pa, pr) {
@@ -721,7 +1110,8 @@
     record: { title: 'Запись', prepHint: 'Возьмите телефон как в AR.',
       hint: 'Медленно поводите телефоном: на небо, вправо-влево, наклоните вбок. В конце — подержите неподвижно.' },
     magnet: { title: 'Магнит', prepHint: 'Поставьте телефон, как в замере покоя, и уберите руки.' },
-    xr: { title: 'Ленты во время опыта WebXR' }
+    xr: { title: 'Ленты во время опыта WebXR' },
+    xrhold: { title: 'Ленты во время опыта «WebXR: удержание»' }
   };
   var MAGNET_HINTS = {
     still: 'Не трогайте телефон.',
@@ -991,6 +1381,12 @@
     setText('xrSupport', 'WebXR immersive-ar: ' + (xr.support || 'проверяем…') + (xr.secureContext === false ? ' (страница не по https)' : ''));
     var last = xr.experiments[xr.experiments.length - 1];
     setText('xrResult', last ? xrWords(last) : '');
+    var lastHold = xr.holds[xr.holds.length - 1], holdText = '';
+    if (lastHold) {
+      try { holdText = holdWords(lastHold, xr.holds.length); }
+      catch (e) { holdText = 'Опыт «WebXR: удержание» записан, итог словами не построен (' + e.message + '). Сохраните файл.'; }
+    }
+    setText('holdResult', holdText);
     setButtons();
   }
   function share(n, d) { return d ? num(100 * n / d, 0) + ' %' : '—'; }
@@ -1167,6 +1563,241 @@
     });
   }
 
+  /* ---------- WebXR: удержание (задача 5-22) ---------- */
+  /** Где прицел на панели: доли −1…1 от её центра (x вправо, y вверх). Прицел стоит в центре панели — ждём 0 и 0. */
+  function holdCross(overlay) {
+    var o = overlay.getBoundingClientRect(), c = $('holdCross').getBoundingClientRect();
+    if (!(o.width > 0) || !(o.height > 0)) return null;
+    return {
+      nx: round(2 * (c.left + c.width / 2 - o.left) / o.width - 1, 4),
+      ny: round(1 - 2 * (c.top + c.height / 2 - o.top) / o.height, 4),
+      overlay: [round(o.width, 1), round(o.height, 1)], window: [window.innerWidth, window.innerHeight],
+      dpr: window.devicePixelRatio || 1
+    };
+  }
+  /** Надписи панели опыта: подсказка шага, остаток времени, есть ли положение, счётчик отметок. */
+  function holdPaint(now) {
+    var hs = state.hold;
+    if (!hs) return;
+    var run = hs.run;
+    if (!run) {
+      setText('holdStep', 'Открываем камеру… Если Chrome спросит разрешение — разрешите.');
+      setText('holdInfo', '');
+      setText('holdMark', 'Отметка');
+      $('holdMark').disabled = true;
+      $('holdUndo').disabled = true;
+      setText('holdEnd', 'Отмена');
+      return;
+    }
+    var el = now - run.t0, n = run.count();
+    var st = run.steps[run.stepIndex];
+    var hint;
+    if (!run.poseFrames) {
+      hint = 'Ждём положение: медленно поводите телефоном по предметам вокруг.';
+    } else if (st.kind === 'time') {
+      var wait = HOLD.timeEveryS * 1000 - (el - run.lastMarkMs());
+      hint = wait > 0 ? st.hint + ' Следующая — через ' + mmss(wait / 1000) + '.' : 'Пора: наведите прицел на предмет — «Отметка».';
+    } else {
+      hint = 'Шаг ' + (run.stepIndex + 1) + ' из ' + run.steps.length + '. ' + st.hint;
+    }
+    setText('holdStep', hint);
+    setText('holdInfo', 'осталось ' + mmss((run.plannedMs - el) / 1000) + ' · положение: ' +
+      (hs.pose === 'ok' ? 'есть' : hs.pose === 'emulated' ? 'только поворот' : 'нет'));
+    $('holdInfo').classList.toggle('bad', hs.pose !== 'ok');
+    var flash = now < hs.flashUntil;
+    setText('holdMark', (flash ? '✓ ' : '') + 'Отметка' + (n ? ' · ' + n : ''));
+    $('holdMark').classList.toggle('on', flash);
+    $('holdMark').disabled = !run.poseFrames;
+    $('holdUndo').disabled = !n;
+    setText('holdEnd', now < hs.confirmUntil ? 'Точно закончить?' : 'Закончить');
+  }
+  function holdPress(e) {
+    var hs = state.hold;
+    if (!hs || !hs.run || !hs.run.poseFrames) return;
+    // Отметка берётся по касанию (pointerdown): оно раньше, чем click, и ближе к мигу, когда прицел был на предмете.
+    // click того же нажатия пропускается; click без касания (клавиатура, подмена на ПК) — тоже отметка.
+    if (e.type === 'pointerdown') hs.down = true;
+    else if (hs.down) { hs.down = false; return; }
+    var now = performance.now();
+    hs.run.cross = holdCross($('holdOverlay')) || hs.run.cross;
+    hs.run.mark(eventTime(e));
+    hs.flashUntil = now + 500;
+    holdPaint(now);
+  }
+  function holdUndoPress() {
+    var hs = state.hold;
+    if (!hs || !hs.run) return;
+    hs.run.undo();
+    hs.flashUntil = 0;
+    holdPaint(performance.now());
+  }
+  function holdEndPress() {
+    var hs = state.hold, now = performance.now();
+    // идущий опыт — переспросить (случайное нажатие стоило бы пяти минут); сессии ещё нет — отмена сразу
+    if (hs && hs.run && !(now < hs.confirmUntil)) { hs.confirmUntil = now + 3000; holdPaint(now); return; }
+    if (hs) hs.byButton = true;
+    if (state.xrSession) state.xrSession.end().catch(function () { /* уже закрыта */ });
+    else if (state.xrCancel) state.xrCancel();
+  }
+
+  async function runHold() {
+    // Как у опыта выше: датчики уже включены (кнопка до того закрыта), requestSession — первый вызов нажатия
+    if (state.busy || !state.xr.immersiveAr || !state.sensorsOn) return;
+    state.busy = 'hold';
+    setButtons();
+    var plannedS = state.holdSeconds, at = new Date().toISOString();
+    var info = { error: null, domOverlay: null, wakeLock: null, features: null };
+    var overlay = $('holdOverlay');
+    var hs = state.hold = { run: null, pose: 'none', flashUntil: 0, confirmUntil: 0, down: false, byButton: false };
+    holdPaint(performance.now());
+    overlay.hidden = false;
+    var session = null, ended = false, timer = null, run = null, feedSession = null, endedBy = null, lock = null;
+    function done() {
+      if (ended) return;
+      ended = true;
+      if (timer) clearInterval(timer);
+      overlay.hidden = true;
+      overlay.classList.remove('live');
+      state.xrSession = null;
+      state.xrCancel = null;
+      state.hold = null;
+      if (feedSession && state.sink === feedSession) state.sink = null;
+      if (run && state.rotSink === run) state.rotSink = null;
+      if (lock) lock.release().catch(function () { /* уже снят */ });
+      var h;
+      if (run) {
+        var now = performance.now();
+        run.finish(now, endedBy || (hs.byButton ? 'button' : 'session'));
+        feedSession.finish(now - feedSession.t0, run.endedBy === 'timer');
+        feedSession.summary = analyze(feedSession);
+        // расчёт итога не должен стоить записи: упал — сырые кадры и отметки всё равно ложатся в файл, их разберёт ПК
+        try {
+          h = Core.holdRecord(run, feedSession);
+        } catch (e) {
+          h = Core.holdRecord(run);
+          if (!info.error) info.error = 'итог на странице не посчитан (' + e.name + ': ' + e.message + ')';
+        }
+        h.feedsTest = state.tests.length;        // номер замера с лентами этого опыта в списке tests (с нуля)
+        state.tests.push(feedSession);
+      } else {
+        h = { kind: 'hold', at: at, plannedS: plannedS, frames: 0, marks: [] };
+      }
+      h.error = info.error;
+      h.domOverlay = info.domOverlay;
+      h.wakeLock = info.wakeLock;
+      h.features = info.features;
+      state.xr.holds.push(h);
+      state.unsaved = true;
+      state.busy = null;
+      renderXr();
+      renderResults();
+    }
+    // Сессия может не открыться долго (Chrome ставит «Сервисы Google Play для AR»): «Отмена» на панели снимает опыт
+    state.xrCancel = function () { info.error = 'отменено: сессия WebXR так и не открылась'; done(); };
+    try {
+      session = await navigator.xr.requestSession('immersive-ar', {
+        requiredFeatures: ['local'], optionalFeatures: ['dom-overlay'], domOverlay: { root: overlay }
+      });
+      if (ended) { session.end().catch(function () { /* уже закрыта */ }); return; }   // опыт отменён, пока ждали
+      state.xrCancel = null;
+      state.xrSession = session;
+      session.addEventListener('end', done);
+      info.domOverlay = session.domOverlayState ? session.domOverlayState.type : null;
+      info.features = session.enabledFeatures ? Array.prototype.slice.call(session.enabledFeatures) : null;
+      if (!info.domOverlay) {
+        // Панели поверх картинки нет: на экране была бы одна камера, без прицела и кнопок, — вслепую опыт не идёт
+        info.error = 'панель поверх картинки не открылась (dom-overlay): без прицела и кнопок опыт не идёт';
+        session.end().then(done, done);
+        return;
+      }
+      // сессия открыта: фон панели — прозрачный (под ней картинка камеры); до того он тёмный и закрывает страницу
+      overlay.classList.add('live');
+      var canvas = document.createElement('canvas');
+      var gl = canvas.getContext('webgl', { xrCompatible: true, alpha: true });
+      if (gl && gl.makeXRCompatible) await gl.makeXRCompatible();
+      session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+      var space = await session.requestReferenceSpace('local');
+      if (ended) return;
+      space.addEventListener('reset', function (ev) { if (run) run.reset(performance.now(), ev.transform); });
+      // Сессия и сама держит экран включённым (по исходнику Chromium, на телефоне не проверено); запрет гашения —
+      // страховка: отказ опыту не мешает
+      if (navigator.wakeLock && navigator.wakeLock.request) {
+        navigator.wakeLock.request('screen').then(function (l) {
+          info.wakeLock = 'взят';
+          if (ended) l.release().catch(function () { /* уже снят */ }); else lock = l;
+        }, function (e) { info.wakeLock = 'отказ: ' + e.name; });
+      } else {
+        info.wakeLock = 'нет в браузере';
+      }
+      var t0 = performance.now();
+      run = hs.run = new Core.HoldRun({ plannedMs: plannedS * 1000, t0: t0, startedAt: at });
+      run.cross = holdCross(overlay);
+      // ленты во время опыта пишутся замером 'xrhold', скорость поворота — в сам опыт
+      feedSession = new Core.Session('xrhold', { plannedMs: plannedS * 1000, t0: t0, startedAt: at });
+      ['abs', 'rel'].forEach(function (f) { feedSession.seed(f, state.live[f].last); });
+      state.sink = feedSession;
+      state.rotSink = run;
+      var onFrame = function (time, frame) {
+        if (ended) return;
+        session.requestAnimationFrame(onFrame);
+        var layer = session.renderState.baseLayer;
+        if (gl && layer) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+        var pose = frame.getViewerPose(space);
+        var view = pose && pose.views && pose.views.length ? pose.views[0] : null;
+        hs.pose = run.frame(performance.now(), pose, view, view && layer && layer.getViewport ? layer.getViewport(view) : null);
+      };
+      session.requestAnimationFrame(onFrame);
+      timer = setInterval(function () {
+        var now = performance.now();
+        // сначала конец по времени: ошибка в надписях не должна оставить сессию открытой
+        if (now - t0 >= plannedS * 1000 && !endedBy) { endedBy = 'timer'; session.end().then(done, done); }
+        holdPaint(now);
+      }, 200);
+      holdPaint(performance.now());
+    } catch (e) {
+      if (!info.error) info.error = e.name + ': ' + e.message;
+      if (session) { try { session.end().catch(function () { /* уже закрыта */ }); } catch (er) { /* уже закрыта */ } }
+      done();
+    }
+  }
+
+  /** Итог опыта «WebXR: удержание» словами — коротко; подробный разбор файла — на ПК (hold-analyze.js). */
+  function holdWords(h, count) {
+    var head = 'Опыт «WebXR: удержание»' + (count > 1 ? ' № ' + count : '');
+    var s = h.summary;
+    if (!s && h.rec) return head + ': запись есть (кадров ' + h.frames + ', отметок ' + h.marks.length + '), но ' + (h.error || 'итог не посчитан') + '. Сохраните файл: разбор — на ПК.';
+    if (!s) return head + ' не удался: ' + (h.error || 'сессия не открылась') + '.';
+    var range = function (key) {
+      var lo = null, hi = null;
+      s.marks.forEach(function (mk) {
+        var v = mk[key];
+        if (v == null) return;
+        if (lo === null || v < lo) lo = v;
+        if (hi === null || v > hi) hi = v;
+      });
+      if (lo === null) return 'нет данных';
+      // округлить до печати: иначе −0,04 выходит как «−0,0», а +0,04 — как «+0,0»
+      return 'от ' + signed(round(lo, 1) || 0, 1) + ' до ' + signed(round(hi, 1) || 0, 1) + '°';
+    };
+    var blind = s.marks.filter(function (mk) { return !mk.pose; }).length;
+    var text = head + ': ' + mmss(s.durationS) + ', кадров ' + s.frames + (s.fps != null ? ' (' + num(s.fps, 0) + ' в секунду)' : '') +
+      '; без положения — ' + s.noPose.frames + (s.noPose.frames ? ' (самый долгий пропуск ' + num(s.noPose.longestS, 1) + ' с)' : '') +
+      '; сбросов слежения — ' + s.resets + '. Отметок: ' + s.validMarks + (s.cancelledMarks ? ' (отменено ' + s.cancelledMarks + ')' : '') +
+      (blind ? ', из них без положения ARCore — ' + blind : '') + '. ';
+    text += s.validMarks >= 2
+      ? 'Курс на предмет от первой отметки: по ARCore — ' + range('dXr') + '; по ленте без компаса — ' + range('dRel') +
+        '; по ленте с компасом — ' + range('dAbs') + '. '
+      : 'Для вывода нужны хотя бы две отметки. ';
+    text += 'Скорость поворота: ' + (s.rotation.events ? 'до ' + num(s.rotation.maxDegS, 0) + ' °/с' : 'событий devicemotion не было') + '. ';
+    text += h.endedBy === 'timer' ? 'Закончен по времени.' : h.endedBy === 'button' ? 'Закончен кнопкой.' : 'Сессия закрылась сама.';
+    if (h.error) text += ' Ошибка: ' + h.error + '.';
+    return text + ' Сохраните файл: подробный разбор — на ПК.';
+  }
+
   /* ---------- кадры страницы ---------- */
   function frameLoop(ts) {
     var fr = state.frames;
@@ -1234,8 +1865,8 @@
     var report = buildReport({
       savedAt: new Date().toISOString(), site: state.site, device: state.device,
       permission: Object.assign({ absSupported: state.absSupported, sensorsOn: state.sensorsOn,
-        liveEvents: { abs: state.live.abs.count, rel: state.live.rel.count },
-        liveEmpty: { abs: state.live.abs.empty, rel: state.live.rel.empty } }, state.permission),
+        liveEvents: { abs: state.live.abs.count, rel: state.live.rel.count, motion: state.motion.count },
+        liveEmpty: { abs: state.live.abs.empty, rel: state.live.rel.empty, motion: state.motion.empty } }, state.permission),
       generic: state.generic, xr: state.xr, frames: framesSummary(), tests: state.tests
     });
     var name = fileName();
@@ -1257,7 +1888,15 @@
     var busy = !!state.busy;
     ['btnRest', 'btnRecord', 'btnMagnet', 'btnGeneric'].forEach(function (id) { $(id).disabled = busy; });
     $('btnXr').disabled = busy || !state.xr.immersiveAr || !state.sensorsOn;
+    $('btnHold').disabled = busy || !state.xr.immersiveAr || !state.sensorsOn;
     $('btnStop').disabled = !state.run || state.busy !== 'test';
+  }
+  function setHoldSeconds(s) {
+    state.holdSeconds = s;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-hold]'), function (b) {
+      b.classList.toggle('on', +b.getAttribute('data-hold') === s);
+    });
+    setText('btnHold', 'WebXR: удержание, ' + durWord(s));
   }
   function setRecSeconds(s) {
     state.recSeconds = s;
@@ -1274,6 +1913,10 @@
     setText('xrNote', 'Сначала нажмите «Включить датчики» вверху. Камера откроется на весь экран. Первые ' + XR_ROOM_S +
       ' с наведите её на комнату или землю, потом ' + (XR_S - XR_ROOM_S) + ' с — на небо, чтобы в кадре было только небо. Опыт закончится сам.');
     setText('btnXr', 'Опыт WebXR, ' + durWord(XR_S));
+    setText('holdNote', 'Держит ли AR самого Chrome (ARCore) курс. Сначала «Включить датчики» вверху. Встаньте так, чтобы был ' +
+      'виден далёкий предмет — угол дома, мачта, труба, от 300 м. Камера откроется на весь экран с прицелом в центре: ' +
+      'наводите прицел на этот предмет и жмите «Отметка» — страница подскажет, что делать между отметками ' +
+      '(повороты, рывки, взгляд в небо, просто держать). Стойте на одном месте.');
     if (WEBVIEW) {
       setText('webviewNote', 'Страница открыта во встроенном браузере приложения, а не в Chrome: файл здесь может не сохраниться. ' +
         'Откройте её в Chrome (меню ⋮ → «Открыть в Chrome» или скопируйте адрес в Chrome).');
@@ -1299,14 +1942,23 @@
       if (state.xrSession) state.xrSession.end().catch(function () { /* уже закрыта */ });
       else if (state.xrCancel) state.xrCancel();
     });
+    $('btnHold').addEventListener('click', runHold);
+    Array.prototype.forEach.call(document.querySelectorAll('[data-hold]'), function (b) {
+      b.addEventListener('click', function () { if (!state.busy) setHoldSeconds(+b.getAttribute('data-hold')); });
+    });
+    $('holdMark').addEventListener('pointerdown', holdPress);
+    $('holdMark').addEventListener('click', holdPress);
+    $('holdUndo').addEventListener('click', holdUndoPress);
+    $('holdEnd').addEventListener('click', holdEndPress);
     $('btnSave').addEventListener('click', save);
     window.addEventListener('beforeunload', function (e) {
       // Спросить «уйти со страницы?», если есть несохранённые замеры. Без касания страницы Chrome такой вопрос
       // не показывает и пишет ошибку в консоль — тогда и не просим.
       var touched = !navigator.userActivation || navigator.userActivation.hasBeenActive;
-      if (touched && state.unsaved && (state.tests.length || state.generic || state.xr.experiments.length)) { e.preventDefault(); e.returnValue = ''; }
+      if (touched && state.unsaved && (state.tests.length || state.generic || state.xr.experiments.length || state.xr.holds.length)) { e.preventDefault(); e.returnValue = ''; }
     });
     setRecSeconds(30);
+    setHoldSeconds(state.holdSeconds);
     setButtons();
     renderGeneric();
     renderResults();
