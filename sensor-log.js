@@ -27,6 +27,12 @@
  * и режим AR (ar: гироскоп или компас, поправки обеих лент с последнего «Зафиксировать»). У отметок 'fix:' и 'hold:'
  * (нажатие кнопки компаса) поле arAfter — режим и поправки сразу после нажатия. Разбор пар калибровок —
  * tasks/5-07-work/pairs.js.
+ * С задачи 5-21 — непрерывная запись (поле track в сохранённом файле, arLog.track()): пока открыт экран AR, не реже
+ * 10 раз в секунду пишется строка — обе ленты (alpha, beta, gamma), наибольшая за шаг скорость поворота телефона
+ * (devicemotion.rotationRate), режим AR и состояние защиты от рывков (SatContactAr.getHold().guard). Хранятся последние
+ * 20 минут. Отметки, калибровки, «↻ Калиб.», кнопка компаса и срабатывание защиты привязаны к записи: track.events и
+ * поле trackAt у отметки — время от начала записи и номер строки. Места, целей калибровки и времени суток в записи нет.
+ * Разбор рывков — tasks/5-21-work/jerks.js.
  *
  * Без консоли: если тег скрипта дописан в копию (make_copy.py --inject-log), открыть на телефоне адрес
  * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Камера» (опыт 5-10), «Сохранить». То же из консоли:
@@ -73,6 +79,8 @@
     if (e.alpha == null) { counts.absNull++; return; }
     var s = { t: Date.now(), a: e.alpha, b: e.beta || 0, g: e.gamma || 0, absolute: !!e.absolute };
     abs.push(s);
+    track.step.na++;
+    stepFeedRate('wa', feedRate('abs', s));
     while (abs.length && s.t - abs[0].t > BUF_MS) abs.shift();
     if (recording) recording.abs.push([s.t - recording.t0, r3(s.a), r3(s.b), r3(s.g)]);
   }
@@ -81,8 +89,149 @@
     if (e.alpha == null) { counts.relNull++; return; }
     var s = { t: Date.now(), a: e.alpha, b: e.beta || 0, g: e.gamma || 0, absolute: !!e.absolute };
     rel.push(s);
+    track.step.nr++;
+    stepFeedRate('wr', feedRate('rel', s));
     while (rel.length && s.t - rel[0].t > BUF_MS) rel.shift();
     if (recording) recording.rel.push([s.t - recording.t0, r3(s.a), r3(s.b), r3(s.g)]);
+  }
+
+  /* ---------- непрерывная запись (задача 5-21) ----------
+   * Пока открыт экран AR, каждые TRACK_STEP_MS пишется строка: последние углы обеих лент и сколько их событий пришло за
+   * шаг, наибольшая за шаг скорость поворота (длина вектора devicemotion.rotationRate, °/с) и число таких событий,
+   * режим AR, состояние защиты от рывков. Кольцо — последние TRACK_KEEP_MS. Строка — числа через запятую в порядке
+   * TRACK_COLS (пусто — значения нет): так файл в несколько раз короче. В записи только время от её начала: ни места,
+   * ни целей калибровки (Солнце, Луна, ориентир), ни времени суток. */
+  var TRACK_STEP_MS = 80;                    // шаг записи: 12,5 раза в секунду (не реже 10)
+  var TRACK_KEEP_MS = 20 * 60 * 1000;        // кольцо: последние 20 минут (не меньше 15)
+  var TRACK_CAP = Math.ceil(TRACK_KEEP_MS / TRACK_STEP_MS);
+  var TRACK_EVENTS_MAX = 2000;
+  // t — мс от начала записи; aa, ab, ag — углы ленты с компасом (deviceorientationabsolute), na — её событий за шаг,
+  // wa — наибольшая за шаг скорость поворота по самой этой ленте, °/с; ra, rb, rg, nr, wr — то же у ленты без компаса
+  // (deviceorientation); w — наибольшая скорость поворота за шаг по гироскопу (devicemotion.rotationRate), °/с, nm —
+  // событий devicemotion с числами скорости за шаг; mode — 0 до калибровки, 1 гироскоп, 2 компас; g — защита, сумма:
+  // 1 сработала, 2 строка о рывке на экране, 4 скорость от devicemotion, 8 скорость запасным путём (по лентам),
+  // 16 показана строка расхождения лент; gmax — наибольшая скорость после «Зафиксировать» по счёту сайта, °/с;
+  // div — расхождение лент по счёту сайта «компас − гироскоп», °
+  var TRACK_COLS = ['t', 'aa', 'ab', 'ag', 'na', 'wa', 'ra', 'rb', 'rg', 'nr', 'wr', 'w', 'nm', 'mode', 'g', 'gmax', 'div'];
+  function newStep() { return { na: 0, nr: 0, nm: 0, w: null, wa: null, wr: null }; }
+  var track = { t0: null, rows: new Array(TRACK_CAP), head: 0, size: 0, written: 0, events: [], open: false,
+                step: newStep(), motion: { events: 0, rated: 0 }, tripped: false };
+  function r1(v) { return Math.round(v * 10) / 10; }
+  function r2(v) { return Math.round(v * 100) / 100; }
+
+  // Скорость поворота по самой ленте — тем же счётом, что запасной путь защиты сайта: полный угол поворота между
+  // нынешним положением ленты и самым свежим из прежних не моложе TRACK_FEED_BASE_MS, делённый на время между ними
+  // (null — такого прежнего положения ещё нет). У неподвижного телефона событий ленты нет (порог Chrome 0,1°).
+  var TRACK_FEED_BASE_MS = 100;
+  var trail = { abs: [], rel: [] };
+  function rotM(a, b, g) {
+    var al = a * DEG, be = b * DEG, ga = g * DEG;
+    var ca = Math.cos(al), sa = Math.sin(al), cb = Math.cos(be), sb = Math.sin(be), cg = Math.cos(ga), sg = Math.sin(ga);
+    return [ca * cg - sa * sb * sg, -cb * sa, cg * sa * sb + ca * sg, cg * sa + ca * sb * sg, ca * cb, sa * sg - ca * cg * sb, -cb * sg, sb, cb * cg];
+  }
+  function feedRate(key, s) {
+    var tr = trail[key], m = rotM(s.a, s.b, s.g);
+    while (tr.length > 1 && s.t - tr[1].t >= TRACK_FEED_BASE_MS) tr.shift();
+    var ref = (tr.length && s.t - tr[0].t >= TRACK_FEED_BASE_MS) ? tr[0] : null;
+    tr.push({ t: s.t, m: m });
+    if (!ref) return null;
+    var sum = 0;
+    for (var i = 0; i < 9; i++) sum += ref.m[i] * m[i];
+    return Math.acos(clamp1((sum - 1) / 2)) * RAD / ((s.t - ref.t) / 1000);
+  }
+  function stepFeedRate(col, w) {
+    if (w != null && (track.step[col] == null || w > track.step[col])) track.step[col] = w;
+  }
+
+  // Скорость поворота телефона: длина вектора rotationRate, °/с (null — чисел в событии нет)
+  function onMotion(e) {
+    track.motion.events++;
+    var r = e.rotationRate, sum = 0, n = 0;
+    if (r) [r.alpha, r.beta, r.gamma].forEach(function (v) { if (typeof v === 'number' && isFinite(v)) { sum += v * v; n++; } });
+    if (!n) return;
+    track.motion.rated++;
+    var w = Math.sqrt(sum);
+    track.step.nm++;
+    if (track.step.w == null || w > track.step.w) track.step.w = w;
+  }
+
+  /** Привязка к записи: время от её начала и число уже записанных строк (следующая строка получит этот номер). */
+  function trackRef() {
+    return track.t0 == null ? null : { t: Date.now() - track.t0, n: track.written };
+  }
+  function trackEvent(kind, extra) {
+    var ref = trackRef();
+    if (!ref) return null;
+    var ev = { t: ref.t, n: ref.n, kind: kind };
+    if (extra) Object.keys(extra).forEach(function (k) { ev[k] = extra[k]; });
+    track.events.push(ev);
+    if (track.events.length > TRACK_EVENTS_MAX) track.events.shift();
+    return ev;
+  }
+  /** Вид отметки по началу подписи — в записи остаётся только он (в подписи «Снимка» — дата и время). */
+  function markKind(label) {
+    var l = String(label || '');
+    return /^fix:/.test(l) ? 'fix' : /^hold:/.test(l) ? 'hold' : /^snap:/.test(l) ? 'snap' : /^camera-probe/.test(l) ? 'camera' : 'mark';
+  }
+
+  function trackStep() {
+    var av = document.getElementById('arView');
+    var open = !!av && !av.hidden;
+    var now = Date.now();
+    if (open !== track.open) {
+      track.open = open;
+      if (open && track.t0 == null) track.t0 = now;
+      trackEvent(open ? 'ar-open' : 'ar-close');
+    }
+    var st = track.step;
+    track.step = newStep();
+    if (!open) return;
+    var a = abs.length ? abs[abs.length - 1] : null, r = rel.length ? rel[rel.length - 1] : null;
+    var h = null;
+    try { h = window.SatContactAr && window.SatContactAr.getHold ? window.SatContactAr.getHold() : null; } catch (err) { h = null; }
+    var g = h && h.guard ? h.guard : null;
+    var bits = '';
+    if (h) {
+      bits = (g && g.tripped ? 1 : 0) + (g && g.shown ? 2 : 0) + (g && g.source === 'motion' ? 4 : 0) +
+        (g && g.source === 'feed' ? 8 : 0) + (h.warn && h.warn.shown ? 16 : 0);
+    }
+    var tripped = !!(g && g.tripped);
+    if (tripped && !track.tripped) {
+      trackEvent('guard', { rate: g.trip ? r1(g.trip.rate) : null, source: g.trip ? g.trip.source : null });
+    }
+    track.tripped = tripped;
+    var row = [now - track.t0,
+      a ? r2(a.a) : '', a ? r2(a.b) : '', a ? r2(a.g) : '', st.na, st.wa == null ? '' : r1(st.wa),
+      r ? r2(r.a) : '', r ? r2(r.b) : '', r ? r2(r.g) : '', st.nr, st.wr == null ? '' : r1(st.wr),
+      st.w == null ? '' : r1(st.w), st.nm,
+      h ? (h.mode === 'gyro' ? 1 : h.mode === 'compass' ? 2 : 0) : '', bits,
+      g && g.max != null ? r1(g.max) : '', h && h.warn && h.warn.value != null ? r2(h.warn.value) : ''].join(',');
+    if (track.size < TRACK_CAP) { track.rows[(track.head + track.size) % TRACK_CAP] = row; track.size++; }
+    else { track.rows[track.head] = row; track.head = (track.head + 1) % TRACK_CAP; }
+    track.written++;
+  }
+
+  /** Непрерывная запись как она ляжет в файл: строки по порядку (самая старая — первая) и события. */
+  function trackData() {
+    var rows = [];
+    for (var i = 0; i < track.size; i++) rows.push(track.rows[(track.head + i) % TRACK_CAP]);
+    var g = null;
+    try { g = window.SatContactAr && window.SatContactAr.getHold ? window.SatContactAr.getHold().guard : null; } catch (err) { g = null; }
+    return {
+      version: 1, stepMs: TRACK_STEP_MS, keepMs: TRACK_KEEP_MS, cols: TRACK_COLS,
+      about: 'строка — числа через запятую в порядке cols, пусто — значения нет; t — мс от начала записи; aa, ab, ag — ' +
+        'углы ленты с компасом, na — её событий за шаг, wa — наибольшая за шаг скорость поворота по самой ленте, ' +
+        'град/с; ra, rb, rg, nr, wr — то же у ленты без компаса; w — наибольшая скорость поворота за шаг по гироскопу ' +
+        '(devicemotion.rotationRate), град/с, nm — событий с числами скорости; mode — 0 до калибровки, ' +
+        '1 гироскоп, 2 компас; g — защита, сумма: 1 сработала, 2 строка о рывке на экране, 4 скорость от devicemotion, ' +
+        '8 скорость по лентам, 16 строка расхождения лент; gmax — наибольшая скорость после «Зафиксировать», град/с; ' +
+        'div — расхождение лент «компас − гироскоп», град. events: n — номер строки (с начала записи), kind — ar-open, ' +
+        'ar-close, fix, recalib, hold, mark, snap, camera, guard; mark — номер отметки в marks',
+      written: track.written, dropped: track.written - track.size, open: track.open,
+      limitDps: g ? g.limitDps : null,
+      motion: { events: track.motion.events, rated: track.motion.rated, permission: g && g.motion ? g.motion.permission : null },
+      events: track.events.slice(), rows: rows
+    };
   }
 
   // Среднее по последним ms миллисекундам (углы — через синус и косинус)
@@ -136,7 +285,12 @@
     return { mode: h.mode, pref: h.pref, reason: h.reason, feed: h.feed, calibState: h.calibState, available: h.available,
              relativeIsCompass: h.relativeIsCompass,
              calib: c ? { absolute: r3(c.absolute), relative: r3(c.relative), declination: r3(c.declination), at: c.at } : null,
-             warn: { shown: h.warn.shown, value: r3(h.warn.value) } };
+             warn: { shown: h.warn.shown, value: r3(h.warn.value) },
+             // 5-21: защита от рывков (на коде до 5-21 её нет — null)
+             guard: h.guard ? { tripped: h.guard.tripped, shown: h.guard.shown, rate: r3(h.guard.rate), source: h.guard.source,
+               max: r3(h.guard.max), maxSource: h.guard.maxSource, limitDps: h.guard.limitDps,
+               trip: h.guard.trip ? { rate: r3(h.guard.trip.rate), source: h.guard.trip.source, at: h.guard.trip.at } : null,
+               motion: h.guard.motion } : null };
   }
 
   function mark(label) {
@@ -156,8 +310,12 @@
       staleMs: m.staleMs,  // > 0: событий за 0,5 с не было, взято последнее значение (возраст, мс)
       // 5-07: обе ленты отдельно (лента с компасом — deviceorientationabsolute, без компаса — deviceorientation) и режим AR
       feeds: { absolute: feedRec(abs), relative: feedRec(rel) },
-      ar: holdInfo()
+      ar: holdInfo(),
+      // 5-21: место отметки в непрерывной записи — время от её начала и номер строки (null — AR ещё не открывали).
+      // Имя trackAt, а не track: у отметки «Камера» поле track — дорожка камеры (его читает tasks/5-19-work/logread.py)
+      trackAt: trackRef()
     };
+    trackEvent(markKind(rec.label), { mark: marks.length });
     var st = state();
     if (st && st.arCameraAz != null) {
       rec.arCameraAz = st.arCameraAz; rec.arCameraEl = st.arCameraEl; rec.arCorrection = st.arCorrection;
@@ -401,7 +559,7 @@
   }
 
   async function data() {
-    return { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state() };
+    return { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state(), track: trackData() };
   }
 
   // Сохранить файлом на самом телефоне (тестовый сайт в интернете: сервера serve.py нет)
@@ -460,8 +618,17 @@
     if (hm) setTimeout(function () { hm.arAfter = holdInfo(); }, 0);
   }, true);
 
+  // 5-21: нажатие «↻ Калиб.» — событие непрерывной записи (отметки не делает)
+  document.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest ? e.target.closest('#arRecalibBtn') : null;
+    if (t) trackEvent('recalib');
+  }, true);
+
   window.addEventListener('deviceorientationabsolute', onAbs);
   window.addEventListener('deviceorientation', onRel);
+  // 5-21: скорость поворота и шаг непрерывной записи. Разрешения журнал не просит (его просит сайт при входе в AR).
+  window.addEventListener('devicemotion', onMotion);
+  setInterval(trackStep, TRACK_STEP_MS);
 
   // Разрешение на датчики журнал сам не просит: с v32 его просит сайт при входе в AR, и чужой запрос без
   // нажатия мог бы испортить проверку входа. Только отмечаем, есть ли функция.
@@ -567,6 +734,8 @@
     var out = { label: 'camera-probe', time: new Date().toISOString() };
     var v = document.getElementById('arVideo');
     var tr = v && v.srcObject && v.srcObject.getVideoTracks ? v.srcObject.getVideoTracks()[0] : null;
+    out.trackAt = trackRef();       // 5-21: место в непрерывной записи; out.track ниже — дорожка камеры
+    trackEvent('camera', { mark: marks.length });
     if (!tr) { out.error = 'AR не открыт — камера не включена'; marks.push(out); return out; }
     out.track = { label: tr.label, settings: tr.getSettings ? tr.getSettings() : null,
       capabilities: tr.getCapabilities ? tr.getCapabilities() : null, constraints: tr.getConstraints ? tr.getConstraints() : null };
@@ -713,6 +882,14 @@
       lines.push('режим AR: ' + (st.ar.mode === 'gyro' ? 'гироскоп' : st.ar.mode === 'compass' ? 'компас' : 'до калибровки') +
         (st.ar.mode && st.ar.reason ? ' (' + st.ar.reason + ')' : ''));
     }
+    // 5-21: скорость поворота по счёту сайта и защита от рывков; сколько записано непрерывной записи
+    var gd = st.ar && st.ar.guard;
+    if (gd) {
+      lines.push('поворот ' + (gd.rate != null ? Math.round(gd.rate) : '—') + ' °/с' + (gd.max != null ? ', наиб. ' + Math.round(gd.max) : '') +
+        (gd.source === 'feed' ? ' (по лентам)' : ''));
+      if (gd.tripped) lines.push('защита: сработала' + (gd.trip ? ' на ' + Math.round(gd.trip.rate) + ' °/с' : ''));
+    }
+    if (track.t0 != null) lines.push('запись ' + Math.round(track.size * TRACK_STEP_MS / 1000) + ' с');
     if (st.arCorrection != null) {
       lines.push('поправка AR ' + f1(st.arCorrection) + '°');
       (st.targets || []).forEach(function (t) {
@@ -730,8 +907,13 @@
   window.arLog = {
     info: info, mark: mark, table: table, record: record, state: state, snap: snap, save: save, data: data, panel: panel,
     camera: cameraProbe, _parseJpegExif: parseJpegExif, _exifFov: exifFov,
+    track: trackData,
     json: function () { return lastJson || JSON.stringify({ marks: marks, records: records }, null, 1); },
-    clear: function () { marks.length = 0; records.length = 0; return 'очищено'; },
+    clear: function () {
+      marks.length = 0; records.length = 0;
+      track.head = 0; track.size = 0; track.written = 0; track.events = []; track.t0 = track.open ? Date.now() : null;
+      return 'очищено';
+    },
     _derive: derive
   };
   console.log('arLog загружен. Команды: arLog.info(), arLog.mark("ровно"), arLog.record(10), arLog.state(), ' +

@@ -1919,6 +1919,15 @@ body {
   text-align: center;
 }
 
+/* Защита от рывков: «после резкого поворота метки могли сбиться» — заметнее строки расхождения лент */
+.ar-view__jerk-warn {
+  padding: 3px 8px;
+  font-weight: 600;
+  color: #ffab40;
+  background: rgba(0, 0, 0, 0.5);
+  border-radius: 6px;
+}
+
 /* ---------- Заглушка для десктопа ---------- */
 .ar-view__fallback {
   position: absolute;

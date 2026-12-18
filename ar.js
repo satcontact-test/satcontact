@@ -49,6 +49,25 @@
   const HOLD_WARN_OFF_DEG = 1;          // снять строку
   const HOLD_STILL_DEG = 1;             // «почти неподвижен»: ось камеры (по ленте без компаса) сдвинулась меньше чем на 1°
   const HOLD_SAMPLE_MS = 800;           // … между двумя сверками не чаще, чем через столько (такт slowLoop — 1 с)
+  // Защита от рывков (задача 5-21). После «Зафиксировать» AR следит за скоростью поворота телефона: после резкого
+  // поворота лента без компаса может потерять курс и больше его не вернуть (проба 18.12.2026: POCO — на 15–60°).
+  // Скорость выше порога — человеку говорится перекалиброваться. Порог — оценка по двум записям WebXR 15.12 по 30 с
+  // (скорость там — по ARCore): POCO сбился на ~21° при повороте до ~208 °/с (выше 120 °/с — 0,57 с), Samsung — на
+  // 13–17° при рывке ~725 °/с, а при 183–205 °/с ушёл на 5,7° и вернулся; обычные движения в тех же записях — до
+  // ~50 °/с — ленты не сбивали. Окончательное значение — по непрерывной записи владельца (журнал тестового сайта,
+  // ?arlog=1).
+  const JERK_RATE_DPS = 120;            // порог скорости поворота, °/с
+  const JERK_GRACE_MS = 400;            // столько после «Зафиксировать» скорость не считается: нажатие пальцем и вибрация
+  // Откуда скорость: devicemotion.rotationRate (гироскоп; Chrome шлёт 60 раз в секунду). Где его нет или числа пустые —
+  // запасной путь по лентам ориентации: угол поворота между положениями ленты, разнесёнными не меньше чем на
+  // JERK_FEED_BASE_MS, делённый на время между ними; берётся каждая из двух лент. Оговорки запасного пути: Chrome шлёт
+  // событие ленты только при сдвиге от 0,1° и огрубляет углы до 0,1° (на базе 100 мс это до ~3 °/с — порогу не мешает);
+  // короткий пик усредняется (запись 15.12, POCO: 168 °/с против 208 по ARCore); поворот, которого лента не заметила,
+  // по ней не виден (запись 15.12, Samsung: лента без компаса — 51 °/с при 725 °/с по ARCore, лента с компасом —
+  // 170 °/с) — поэтому смотрятся обе ленты. Скачок самого компаса на 12° и больше за 0,1 с запасной путь тоже сочтёт
+  // рывком: по лентам его от поворота не отличить.
+  const JERK_FEED_BASE_MS = 100;
+  const JERK_MOTION_FRESH_MS = 1000;    // rotationRate «есть», пока событие с числами было не раньше, чем столько назад
   const ORBITS_RETRY_MS = 5000;         // как часто повторять загрузку орбит, пока их нет
   // Калибровка по ориентиру на карте. Пороги — по точности места (accuracy GPS-сервиса, метры), а не по слову «gps»:
   // ошибка азимута на ориентир ≈ atan(ошибка места / расстояние до ориентира).
@@ -72,6 +91,7 @@
   let elCalibLandmarkRow, elCalibLandmarkInfo, elCalibLandmarkWarn, elCalibLandmarkEdit, elCalibLandmarkSteer;
   let elRecalibBtn;
   let elHoldRow, elHoldText, elHoldBtn, elHoldWarn;   // после калибровки: чем держится картинка, кнопка компаса, расхождение
+  let elJerkWarn;                   // строка защиты от рывков: «после резкого поворота метки могли сбиться»
   let elArGpsIndicator, elArGpsCoords, elArGpsSrc, elArGpsAge, elArGpsNetBtn;
   let magnifierButtons = [];        // кнопка лупы в панели калибровки
 
@@ -129,6 +149,17 @@
   let holdReason = '';              // почему кнопки нет: 'no-relative' | 'relative-absolute' (нет ленты без компаса), 'no-compass'
   // Строка расхождения лент: показана ли, последнее расхождение (компас − гироскоп, градусы), прошлая поза для «неподвижен»
   let holdWarn = { shown: false, value: null, sample: null };
+
+  /* ====== Защита от рывков после калибровки ======
+     tripped — сработала: скорость поворота после «Зафиксировать» дошла до JERK_RATE_DPS; держится до новой калибровки.
+     rate, source — последняя скорость (°/с) и откуда она: 'motion' — devicemotion.rotationRate, 'feed' — запасной путь
+     по лентам ориентации. max, maxSource — наибольшая скорость после «Зафиксировать». trip — { rate, source, at }. */
+  let jerk = { tripped: false, rate: null, source: null, max: null, maxSource: null, trip: null };
+  // devicemotion: ответ на запрос разрешения ('none' — спрашивать нечем), число событий, из них с числами скорости,
+  // время последнего события с числами
+  let motionState = { permission: 'none', events: 0, rated: 0, at: 0 };
+  // запасной путь: последние положения каждой ленты [{ t, m }] — опора не моложе JERK_FEED_BASE_MS и всё после неё
+  let feedTrail = { absolute: [], relative: [] };
 
   /* ====== Калибровочная машина состояний ====== */
   let calibState = 'calibrating';  // 'calibrating' | 'rendering'
@@ -1219,6 +1250,7 @@
   function onOrientationAbsolute(evt) {
     if (evt.alpha == null) return;
     feedAngles.absolute = takeAngles(evt);
+    noteFeedTurn('absolute', feedAngles.absolute);
     if (sensorState.feed !== 'absolute') {
       // У лент разный ноль курса: после «Зафиксировать» картинку ведёт лента режима удержания, и только кнопка
       // режима (с поправкой этой ленты с того же нажатия) переводит её на другую.
@@ -1233,6 +1265,7 @@
     if (evt.alpha == null) return;
     if (evt.absolute === true) relativeIsCompass = true;
     feedAngles.relative = takeAngles(evt);
+    noteFeedTurn('relative', feedAngles.relative);
     if (sensorState.feed === 'relative') applyOrientation(evt.alpha, evt.beta, evt.gamma);
     else if (sensorState.feed === null) adoptRelativeFeed();
   }
@@ -1243,6 +1276,93 @@
     if (sensorState.feed !== null || !r || Date.now() < relativeAllowedAt) return;
     sensorState.feed = 'relative';
     applyOrientation(r.alpha, r.beta, r.gamma);
+  }
+
+  /* ==========================================================================
+     Защита от рывков: скорость поворота телефона после калибровки (devicemotion.rotationRate; запасной путь — ленты)
+     ========================================================================== */
+  /** Скорость поворота из события devicemotion, °/с: длина вектора rotationRate; null — чисел в событии нет. */
+  function rotationRateDps(r) {
+    if (!r) return null;
+    var sum = 0, n = 0;
+    [r.alpha, r.beta, r.gamma].forEach(function (v) {
+      if (typeof v === 'number' && isFinite(v)) { sum += v * v; n++; }
+    });
+    return n ? Math.sqrt(sum) : null;
+  }
+
+  function onDeviceMotion(evt) {
+    motionState.events++;
+    var w = rotationRateDps(evt.rotationRate);
+    if (w == null) return;            // гироскопа нет или числа пустые — работает запасной путь по лентам
+    motionState.rated++;
+    motionState.at = Date.now();
+    noteTurnRate(w, 'motion');
+  }
+
+  /** Есть ли сейчас скорость от devicemotion: событие с числами было не раньше JERK_MOTION_FRESH_MS назад. */
+  function motionFresh() {
+    return motionState.at > 0 && Date.now() - motionState.at < JERK_MOTION_FRESH_MS;
+  }
+
+  /**
+   * Запасной путь: скорость поворота по ленте feed после её нового события a (takeAngles), °/с — полный угол поворота
+   * между этим положением и самым свежим из прежних не моложе JERK_FEED_BASE_MS, делённый на время между ними.
+   * null — такого прежнего положения ещё нет. Время — настоящее между событиями (а не база): если страница замирала
+   * и событий не было, скорость выходит средней за паузу, а не завышенной.
+   */
+  function feedTurnRate(feed, a) {
+    var trail = feedTrail[feed];
+    var m = new Float64Array(9);
+    computeOrientationMatrix(a.alpha, a.beta, a.gamma, m);
+    while (trail.length > 1 && a.t - trail[1].t >= JERK_FEED_BASE_MS) trail.shift();
+    var ref = (trail.length && a.t - trail[0].t >= JERK_FEED_BASE_MS) ? trail[0] : null;
+    trail.push({ t: a.t, m: m });
+    if (!ref) return null;
+    var tr = 0;
+    for (var i = 0; i < 9; i++) tr += ref.m[i] * m[i];
+    return Math.acos(Math.max(-1, Math.min(1, (tr - 1) / 2))) * RAD / ((a.t - ref.t) / 1000);
+  }
+
+  /** Новое событие ленты: её положение — в запасной путь; скорость по ленте идёт в дело, только пока нет rotationRate. */
+  function noteFeedTurn(feed, a) {
+    var w = feedTurnRate(feed, a);
+    if (w == null || motionFresh()) return;
+    noteTurnRate(w, 'feed');
+  }
+
+  /**
+   * Новое значение скорости поворота. Защита следит только после «Зафиксировать» (и JERK_GRACE_MS после нажатия):
+   * копит наибольшую скорость и при JERK_RATE_DPS срабатывает — до новой калибровки.
+   */
+  function noteTurnRate(w, source) {
+    jerk.rate = w;
+    jerk.source = source;
+    if (calibState !== 'rendering' || !holdCalib || Date.now() - holdCalib.at < JERK_GRACE_MS) return;
+    if (jerk.max == null || w > jerk.max) { jerk.max = w; jerk.maxSource = source; }
+    if (jerk.tripped || w < JERK_RATE_DPS) return;
+    jerk.tripped = true;
+    jerk.trip = { rate: w, source: source, at: Date.now() };
+    showHoldWarn();
+  }
+
+  /** Новая калибровка, «↻ Калиб.», вход и выход: защита снята, наибольшая скорость считается заново. */
+  function resetJerk() {
+    jerk = { tripped: false, rate: jerk.rate, source: jerk.source, max: null, maxSource: null, trip: null };
+    showHoldWarn();
+  }
+
+  /** Ответ браузера о доступе к devicemotion: 'granted', 'denied', 'prompt' или 'error' (сам вызов не удался). */
+  function askMotionPermission() {
+    try {
+      return Promise.resolve(window.DeviceMotionEvent.requestPermission()).catch(function (e) {
+        console.warn('ar.js: motion permission error', e);
+        return 'error';
+      });
+    } catch (e) {
+      console.warn('ar.js: motion permission error', e);
+      return Promise.resolve('error');
+    }
   }
 
   /** Ответ браузера о доступе к ленте ориентации: 'granted', 'denied', 'prompt' или 'error' (сам вызов не удался). */
@@ -1301,15 +1421,36 @@
       sensorAccess = 'silent';
       if (calibState === 'calibrating') updateCalibButtons();
     }, SENSOR_SILENCE_MS);
+
+    startMotion(session);           // ответа не ждём: вход в AR от devicemotion не зависит
+  }
+
+  /**
+   * Скорость поворота для защиты от рывков — devicemotion. Разрешение — тем же нажатием «НАВЕСТИСЬ», сразу за
+   * ориентацией: нового нажатия оно не просит (в Safari доступ к движению и ориентации общий, и после «да» на
+   * ориентацию окна уже нет). Отказ — AR работает как прежде, защита идёт запасным путём по лентам.
+   */
+  async function startMotion(session) {
+    var DME = window.DeviceMotionEvent;
+    if (DME && typeof DME.requestPermission === 'function') {
+      var answer = await askMotionPermission();
+      if (session !== arSession || !active) return;
+      motionState.permission = answer;
+      if (answer !== 'granted' && answer !== 'error') return;
+    }
+    window.addEventListener('devicemotion', onDeviceMotion);
   }
 
   function stopSensors() {
     window.removeEventListener('deviceorientationabsolute', onOrientationAbsolute);
     window.removeEventListener('deviceorientation', onOrientationRelative);
+    window.removeEventListener('devicemotion', onDeviceMotion);
     if (feedTimerId) { clearTimeout(feedTimerId); feedTimerId = null; }
     if (silenceTimerId) { clearTimeout(silenceTimerId); silenceTimerId = null; }
     feedAngles = { absolute: null, relative: null };
     relativeIsCompass = false;
+    motionState = { permission: 'none', events: 0, rated: 0, at: 0 };
+    feedTrail = { absolute: [], relative: [] };
   }
 
   /* ==========================================================================
@@ -1661,6 +1802,7 @@
 
     refreshOrientationMatrix();
     resetHoldWarn();
+    resetJerk();                    // новая калибровка снимает защиту от рывков
     clearCelestialAvailTimer();
     setMagnifier(1);                // после «Зафиксировать» вид обычный
     enterRendering();
@@ -1742,16 +1884,42 @@
     showHoldWarn();
   }
 
+  /** Показана ли строка защиты от рывков: защита сработала, а картинку ведёт лента без компаса. */
+  function jerkWarnShown() {
+    return calibState === 'rendering' && holdMode === 'gyro' && jerk.tripped;
+  }
+
+  /**
+   * Две строки предупреждений после калибровки: защита от рывков и расхождение лент. На экране — одна.
+   * Режим «гироскоп», защита сработала — строка о рывке; она главнее и заменяет строку расхождения (причина названа,
+   * действие то же — «↻ Калиб.»), а расхождение с компасом, если оно сейчас «показано», стоит в ней в скобках.
+   * Режим «компас» — строки о рывке нет: картинку ведёт лента с компасом, её рывок надолго не сбивает; но защита
+   * остаётся сработавшей, и строка появится, как только человек вернёт «Без компаса». Строка расхождения в режиме
+   * «компас» после рывка не советует «Без компаса»: лента без компаса и есть подозреваемая.
+   */
   function showHoldWarn() {
-    if (!elHoldWarn) return;
     var w = holdWarn;
-    var show = calibState === 'rendering' && !!holdMode && w.shown && w.value != null;
+    var diverged = calibState === 'rendering' && !!holdMode && w.shown && w.value != null;
+    var n = diverged ? formatDeg(Math.abs(w.value)) : '';
+    var jerked = jerkWarnShown();
+    if (elJerkWarn) {
+      elJerkWarn.hidden = !jerked;
+      if (jerked) {
+        elJerkWarn.textContent = 'После резкого поворота метки могли сбиться' +
+          (diverged ? ' (с компасом расходятся на ' + n + ')' : '') + ' — нажмите ↻ Калиб.';
+      }
+    }
+    if (!elHoldWarn) return;
+    var show = diverged && !jerked;
     elHoldWarn.hidden = !show;
     if (!show) return;
-    var n = formatDeg(Math.abs(w.value));
-    elHoldWarn.textContent = holdMode === 'compass'
-      ? 'Гироскоп расходится с картинкой на ' + n + ': картинка по компасу может ошибаться. «Без компаса» или ↻ Калиб.'
-      : 'Компас расходится с картинкой на ' + n + ' — картинку держит гироскоп. Если метки ушли с предметов — ↻ Калиб.';
+    if (holdMode === 'compass') {
+      elHoldWarn.textContent = jerk.tripped
+        ? 'После резкого поворота гироскоп мог сбиться: расходится с картинкой на ' + n + '. Картинку ведёт компас; точнее — ↻ Калиб.'
+        : 'Гироскоп расходится с картинкой на ' + n + ': картинка по компасу может ошибаться. «Без компаса» или ↻ Калиб.';
+    } else {
+      elHoldWarn.textContent = 'Компас расходится с картинкой на ' + n + ' — картинку держит гироскоп. Если метки ушли с предметов — ↻ Калиб.';
+    }
   }
 
   /** Строка режима и кнопка компаса: видны только после калибровки. */
@@ -2072,6 +2240,7 @@
     holdMode = null;
     holdReason = '';
     resetHoldWarn();
+    resetJerk();                    // «↻ Калиб.» снимает защиту от рывков: до новой калибровки она не следит
     updateHoldUi();
     selectedCalibTarget = null;
     landmarkFix = null;
@@ -2587,6 +2756,7 @@
     elHoldText = document.getElementById('arHoldText');
     elHoldBtn = document.getElementById('arHoldBtn');
     elHoldWarn = document.getElementById('arHoldWarn');
+    elJerkWarn = document.getElementById('arJerkWarn');
     elArGpsIndicator = document.getElementById('arGpsIndicator');
     elArGpsCoords = document.getElementById('arGpsCoords');
     elArGpsSrc = document.getElementById('arGpsSrc');
@@ -2630,6 +2800,10 @@
     holdReason = '';
     holdPref = 'gyro';
     resetHoldWarn();
+    // защита от рывков: от прошлого входа не остаётся ни срабатывания, ни скорости
+    jerk = { tripped: false, rate: null, source: null, max: null, maxSource: null, trip: null };
+    motionState = { permission: 'none', events: 0, rated: 0, at: 0 };
+    feedTrail = { absolute: [], relative: [] };
     updateHoldUi();
     orbitsState = 'idle';
     selectedCalibTarget = null;
@@ -2755,6 +2929,7 @@
     holdReason = '';
     holdPref = 'gyro';
     resetHoldWarn();
+    resetJerk();
     updateHoldUi();
     updateCalibCrosshair();
     if (elCalibDelta) elCalibDelta.hidden = true;
@@ -2780,7 +2955,13 @@
     // calib — поправки обеих лент с нажатия «Зафиксировать» (градусы, к ±180°; null — у ленты не было углов), азимут цели,
     // склонение и время нажатия; feeds — последние углы каждой ленты, absolute события и курс оси камеры по ним (без
     // поправки и склонения, 0…360); relativeIsCompass — обычная лента пришла с absolute = true; warn — строка расхождения
-    // лент: показана ли, последнее расхождение «компас − гироскоп» (градусы), пороги
+    // лент: показана ли, последнее расхождение «компас − гироскоп» (градусы), пороги;
+    // guard (задача 5-21) — защита от рывков: tripped — сработала ли (до новой калибровки), shown — показана ли строка
+    // человеку (только в режиме «гироскоп»), rate и source — последняя скорость поворота (°/с) и откуда она ('motion' —
+    // devicemotion.rotationRate, 'feed' — запасной путь по лентам, null — скорости ещё не было), max и maxSource —
+    // наибольшая после «Зафиксировать» (null — до калибровки), trip — { rate, source, at } срабатывания, limitDps — порог,
+    // graceMs — сколько после нажатия скорость не считается, motion — ответ на запрос разрешения devicemotion ('none' —
+    // спрашивать нечем), число его событий и событий с числами
     getHold: function () {
       var feeds = {};
       ['absolute', 'relative'].forEach(function (f) {
@@ -2798,7 +2979,13 @@
         calib: holdCalib ? Object.assign({}, holdCalib) : null,
         feeds: feeds,
         relativeIsCompass: relativeIsCompass,
-        warn: { shown: holdWarn.shown, value: holdWarn.value, onDeg: HOLD_WARN_ON_DEG, offDeg: HOLD_WARN_OFF_DEG }
+        warn: { shown: holdWarn.shown, value: holdWarn.value, onDeg: HOLD_WARN_ON_DEG, offDeg: HOLD_WARN_OFF_DEG },
+        guard: {
+          tripped: jerk.tripped, shown: jerkWarnShown(), rate: jerk.rate, source: jerk.source,
+          max: jerk.max, maxSource: jerk.maxSource, trip: jerk.trip ? Object.assign({}, jerk.trip) : null,
+          limitDps: JERK_RATE_DPS, graceMs: JERK_GRACE_MS,
+          motion: { permission: motionState.permission, events: motionState.events, rated: motionState.rated }
+        }
       };
     },
     // только для чтения: цели калибровки сейчас — [{ id, sky, azimuth, elevation, available, … }]
