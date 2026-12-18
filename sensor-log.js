@@ -22,6 +22,11 @@
  *                              числа его EXIF (сам снимок не сохраняется) — отметка «camera-probe»;
  *   copy(arLog.json())      — то же в буфер обмена ПК (работает только в консоли DevTools).
  * Каждое нажатие «Зафиксировать» в AR записывается отметкой само (метка 'fix:<тело>').
+ * С задачи 5-07 каждая отметка (и «Снимок») пишет обе ленты отдельно — feeds.absolute (deviceorientationabsolute, с
+ * компасом) и feeds.relative (deviceorientation, без компаса): alpha, beta, gamma, absolute, курс и высота оси камеры —
+ * и режим AR (ar: гироскоп или компас, поправки обеих лент с последнего «Зафиксировать»). У отметок 'fix:' и 'hold:'
+ * (нажатие кнопки компаса) поле arAfter — режим и поправки сразу после нажатия. Разбор пар калибровок —
+ * tasks/5-07-work/pairs.js.
  *
  * Без консоли: если тег скрипта дописан в копию (make_copy.py --inject-log), открыть на телефоне адрес
  * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Камера» (опыт 5-10), «Сохранить». То же из консоли:
@@ -66,7 +71,7 @@
   function onAbs(e) {
     counts.abs++;
     if (e.alpha == null) { counts.absNull++; return; }
-    var s = { t: Date.now(), a: e.alpha, b: e.beta || 0, g: e.gamma || 0 };
+    var s = { t: Date.now(), a: e.alpha, b: e.beta || 0, g: e.gamma || 0, absolute: !!e.absolute };
     abs.push(s);
     while (abs.length && s.t - abs[0].t > BUF_MS) abs.shift();
     if (recording) recording.abs.push([s.t - recording.t0, r3(s.a), r3(s.b), r3(s.g)]);
@@ -111,6 +116,29 @@
     return { n: 1, a: s.a, b: s.b, g: s.g, staleMs: Date.now() - s.t };
   }
 
+  // Задача 5-07: одна лента в отметке — углы «сейчас» (как current), absolute последнего события, курс и высота оси камеры
+  function feedRec(buf) {
+    var m = current(buf);
+    if (!m) return null;
+    var d = derive(m.a, m.b, m.g);
+    var last = buf[buf.length - 1];
+    return { alpha: r3(m.a), beta: r3(m.b), gamma: r3(m.g), absolute: last ? !!last.absolute : null,
+             headingAxis: r3(d.headingAxis), elevAxis: r3(d.elevAxis), roll: r3(d.roll), samples: m.n, staleMs: m.staleMs };
+  }
+  // Задача 5-07: режим AR после калибровки — чем держится картинка и поправки обеих лент с нажатия «Зафиксировать»
+  // (SatContactAr.getHold; на коде до 5-07 его нет — null)
+  function holdInfo() {
+    var A = window.SatContactAr;
+    var h = null;
+    try { h = A && A.getHold ? A.getHold() : null; } catch (err) { return { error: String(err) }; }
+    if (!h) return null;
+    var c = h.calib;
+    return { mode: h.mode, pref: h.pref, reason: h.reason, feed: h.feed, calibState: h.calibState, available: h.available,
+             relativeIsCompass: h.relativeIsCompass,
+             calib: c ? { absolute: r3(c.absolute), relative: r3(c.relative), declination: r3(c.declination), at: c.at } : null,
+             warn: { shown: h.warn.shown, value: r3(h.warn.value) } };
+  }
+
   function mark(label) {
     var m = current(abs);
     var src = 'deviceorientationabsolute';
@@ -125,11 +153,15 @@
       label: String(label || ('отметка ' + (marks.length + 1))), time: new Date().toISOString(), source: src, samples: m.n,
       alpha: r3(m.a), beta: r3(m.b), gamma: r3(m.g),
       headingOld: r3(d.headingOld), headingAxis: r3(d.headingAxis), elevAxis: r3(d.elevAxis), roll: r3(d.roll),
-      staleMs: m.staleMs   // > 0: событий за 0,5 с не было, взято последнее значение (возраст, мс)
+      staleMs: m.staleMs,  // > 0: событий за 0,5 с не было, взято последнее значение (возраст, мс)
+      // 5-07: обе ленты отдельно (лента с компасом — deviceorientationabsolute, без компаса — deviceorientation) и режим AR
+      feeds: { absolute: feedRec(abs), relative: feedRec(rel) },
+      ar: holdInfo()
     };
     var st = state();
     if (st && st.arCameraAz != null) {
       rec.arCameraAz = st.arCameraAz; rec.arCameraEl = st.arCameraEl; rec.arCorrection = st.arCorrection;
+      rec.arCorrectionFeed = st.arCorrectionFeed;   // 5-07: против какой ленты посчитана поправка AR
       rec.feed = st.feed; rec.camera = st.camera; rec.arMatrix = st.arMatrix;
       if (st.landmarkScreen) rec.landmarkScreen = st.landmarkScreen;
     }
@@ -220,6 +252,9 @@
       out.sensor = { source: msrc, alpha: r3(m.a), beta: r3(m.b), gamma: r3(m.g), headingAxis: r3(d.headingAxis),
                      elevAxis: r3(d.elevAxis), roll: r3(d.roll), staleMs: m.staleMs };
     }
+    // 5-07: обе ленты и режим удержания AR
+    out.feeds = { absolute: feedRec(abs), relative: feedRec(rel) };
+    out.ar = holdInfo();
     // Цели калибровки, как их сейчас считает сайт (v32: Солнце, Луна; с 5-06 — ориентир)
     try {
       var A = window.SatContactAr;
@@ -248,9 +283,15 @@
         var ls = tap.last.landmarkScreen;
         out.landmarkScreen = { x: r3(ls.x), y: r3(ls.y), visible: ls.visible, azimuth: r3(ls.azimuth), elevation: r3(ls.elevation) };
       }
-      if (out.sensor) {
-        // поправка AR = калибровка + магнитное склонение (их сумма; по отдельности снаружи не видны)
+      // 5-07: поправка AR = калибровка + магнитное склонение (их сумма) — против курса той ленты, что рисует картинку
+      // (после калибровки обычно лента без компаса, feed = 'relative'); прежде бралась всегда лента с компасом
+      var pic = out.feed === 'relative' ? current(rel) : (out.feed === 'absolute' ? current(abs) : null);
+      if (pic) {
+        out.arCorrection = r3(norm180(az - derive(pic.a, pic.b, pic.g).headingAxis));
+        out.arCorrectionFeed = out.feed;
+      } else if (out.sensor) {
         out.arCorrection = r3(norm180(az - out.sensor.headingAxis));
+        out.arCorrectionFeed = out.sensor.source;
       }
       // Где цель относительно центра кадра AR: Δ = цель − ось камеры по матрице AR. Если центр кадра (прицел)
       // наведён на Солнце, Δаз и Δэл — ошибка картинки AR в этом направлении.
@@ -407,6 +448,16 @@
     var sel = document.querySelector('.ar-view__calib-target.selected, .ar-view__phase2-body.selected');
     var fm = mark('fix:' + (sel ? (sel.dataset.calibTarget || sel.dataset.body) : '?'));
     if (fm) say('калибровка «' + fm.label.slice(4) + '» записана в журнал; следующая ваша — Отметка ' + (manualMarks + 1));
+    // 5-07: отметка делается до обработки нажатия сайтом; поправки обеих лент этого нажатия и режим — сразу после него
+    if (fm) setTimeout(function () { fm.arAfter = holdInfo(); }, 0);
+  }, true);
+  // 5-07: нажатие кнопки компаса («К компасу» / «Без компаса») — отметка «hold:<режим до>», режим после — arAfter
+  document.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest ? e.target.closest('#arHoldBtn') : null;
+    if (!t) return;
+    var h = holdInfo();
+    var hm = mark('hold:' + (h && h.mode ? h.mode : '?'));
+    if (hm) setTimeout(function () { hm.arAfter = holdInfo(); }, 0);
   }, true);
 
   window.addEventListener('deviceorientationabsolute', onAbs);
@@ -656,6 +707,12 @@
     if (!s) { liveEl.textContent = 'датчики ещё не прислали углов'; return; }
     var lines = ['наклон ' + f1(s.roll) + '°', 'высота ' + f1(s.elevAxis) + '°', 'курс ' + s.headingAxis.toFixed(1) + '°'];
     if (s.staleMs > 2000) lines.push('(углы не менялись ' + Math.round(s.staleMs / 1000) + ' с)');
+    // 5-07: чем держится картинка. Строка есть сразу после входа в AR, если у сайта есть удержание по ленте без компаса
+    // (SatContactAr.getHold, код 5-07): до калибровки — «до калибровки», после — «гироскоп» или «компас»
+    if (st.ar) {
+      lines.push('режим AR: ' + (st.ar.mode === 'gyro' ? 'гироскоп' : st.ar.mode === 'compass' ? 'компас' : 'до калибровки') +
+        (st.ar.mode && st.ar.reason ? ' (' + st.ar.reason + ')' : ''));
+    }
     if (st.arCorrection != null) {
       lines.push('поправка AR ' + f1(st.arCorrection) + '°');
       (st.targets || []).forEach(function (t) {

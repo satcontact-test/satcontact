@@ -1875,6 +1875,50 @@ body {
   display: none !important;
 }
 
+/* Удержание после калибровки: строка режима, кнопка компаса, строка расхождения лент */
+.ar-view__hold {
+  pointer-events: auto;
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+}
+
+.ar-view__hold[hidden],
+.ar-view__hold-btn[hidden],
+.ar-view__hold-warn[hidden] {
+  display: none !important;
+}
+
+.ar-view__hold-btn {
+  padding: 3px 10px;
+  font-size: 0.75rem;
+  font-family: var(--font-sans);
+  color: rgba(255, 255, 255, 0.95);
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 9999px;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.ar-view__hold-btn:hover,
+.ar-view__hold-btn:focus {
+  background: rgba(82, 136, 193, 0.4);
+  border-color: var(--accent);
+  outline: none;
+}
+
+.ar-view__hold-warn {
+  margin: 0;
+  max-width: 100%;
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  line-height: 1.3;
+  color: #ffd54f;
+  white-space: normal;
+  text-align: center;
+}
+
 /* ---------- Заглушка для десктопа ---------- */
 .ar-view__fallback {
   position: absolute;

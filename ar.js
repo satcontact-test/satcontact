@@ -40,6 +40,15 @@
   const CELESTIAL_AVAILABILITY_INTERVAL_MS = 10000;
   const ABSOLUTE_FEED_WAIT_MS = 3000;   // сколько ждать углов от ленты с компасом, прежде чем взять обычную
   const SENSOR_SILENCE_MS = 8000;       // столько без единого события — и человеку говорится, что датчики молчат
+  // Строка расхождения лент после калибровки (Р2.7): курс оси камеры по ленте с компасом и по ленте без компаса, каждый
+  // со своей поправкой с того же нажатия, разошлись. Порог — по замерам 5-20: без поломок расхождение до ~1,25°
+  // (лента без компаса после поворотов ±30–40° — до 0,48°, огрубление двух лент — до 0,54°, крен 10° — 0,13°);
+  // компас даёт больше (POCO 0,45° на градус крена, рывки Samsung ~6°, магнит 5°). Сверяется только у почти неподвижного
+  // телефона: при повороте события двух лент приходят в разные моменты.
+  const HOLD_WARN_ON_DEG = 2;           // показать строку
+  const HOLD_WARN_OFF_DEG = 1;          // снять строку
+  const HOLD_STILL_DEG = 1;             // «почти неподвижен»: ось камеры (по ленте без компаса) сдвинулась меньше чем на 1°
+  const HOLD_SAMPLE_MS = 800;           // … между двумя сверками не чаще, чем через столько (такт slowLoop — 1 с)
   const ORBITS_RETRY_MS = 5000;         // как часто повторять загрузку орбит, пока их нет
   // Калибровка по ориентиру на карте. Пороги — по точности места (accuracy GPS-сервиса, метры), а не по слову «gps»:
   // ошибка азимута на ориентир ≈ atan(ошибка места / расстояние до ориентира).
@@ -62,6 +71,7 @@
   let elCalibDelta;                 // живая разность «азимут цели − курс камеры» до «Зафиксировать»
   let elCalibLandmarkRow, elCalibLandmarkInfo, elCalibLandmarkWarn, elCalibLandmarkEdit, elCalibLandmarkSteer;
   let elRecalibBtn;
+  let elHoldRow, elHoldText, elHoldBtn, elHoldWarn;   // после калибровки: чем держится картинка, кнопка компаса, расхождение
   let elArGpsIndicator, elArGpsCoords, elArGpsSrc, elArGpsAge, elArGpsNetBtn;
   let magnifierButtons = [];        // кнопка лупы в панели калибровки
 
@@ -89,18 +99,36 @@
   let zoomState = { supported: false, base: 1, max: 1, requested: 1, screen: 1 };
 
   /* ====== Сенсоры ====== */
-  // feed — какая лента ориентации даёт углы: 'absolute' (с компасом), 'relative' (обычная) или null (углов ещё нет)
+  // feed — какая лента ориентации рисует картинку: 'absolute' (с компасом), 'relative' (обычная, без компаса) или
+  // null (углов ещё нет); alpha, beta, gamma — её последние углы
   let sensorState = { alpha: 0, beta: 0, gamma: 0, feed: null, timestamp: 0 };
   let sensorReady = false;
   let sensorAccess = 'pending';     // 'pending' — ждём углов; 'denied' — браузер отказал; 'silent' — событий нет
-  let relativeAngles = null;        // последние углы обычной ленты, пока углы берутся не из неё
+  // Последние углы каждой ленты, какая бы из них ни рисовала картинку: { alpha, beta, gamma, absolute, t } или null —
+  // событий ещё не было. Тишина ленты — не её отсутствие: Chrome шлёт событие, только когда угол сдвинулся от 0,1°.
+  let feedAngles = { absolute: null, relative: null };
+  // Обычная лента пришла с absolute = true: телефон не дал «игрового» датчика, и Chrome отдаёт в deviceorientation
+  // ленту с компасом (5-17). Тогда удержание без компаса недоступно.
+  let relativeIsCompass = false;
   let relativeAllowedAt = 0;        // с какого момента обычную ленту можно взять вместо ленты с компасом
   let feedTimerId = null;
   let silenceTimerId = null;
   let orientationMatrix = new Float64Array(9); // 3x3 rotation matrix
   const headingMatrix = new Float64Array(9);   // матрица без поправки — только для курса при калибровке
-  let calibrationDelta = 0;         // azimuth correction in degrees
+  let calibrationDelta = 0;         // поправка курса ленты, что рисует картинку, градусы
   let magneticDeclination = 0;
+
+  /* ====== Удержание картинки после калибровки ======
+     «Зафиксировать» считает поправку для каждой ленты по одной позе (holdCalib). Потом картинку ведёт лента без компаса
+     (режим 'gyro'): наклон телефона её не сбивает. Кнопка «К компасу» переводит картинку на ленту с компасом с её
+     поправкой с того же нажатия (режим 'compass'), «Без компаса» — обратно. Ленты без компаса нет (или она с компасом) —
+     режим 'compass', как до задачи 5-07; ленты с компасом нет — 'gyro' без кнопки. */
+  let holdCalib = null;             // { absolute, relative — поправки (null — у ленты не было углов), trueAzimuth, declination, at }
+  let holdMode = null;              // 'gyro' | 'compass' после калибровки; null — до неё
+  let holdPref = 'gyro';            // выбор человека кнопкой; держится до выхода из AR
+  let holdReason = '';              // почему кнопки нет: 'no-relative' | 'relative-absolute' (нет ленты без компаса), 'no-compass'
+  // Строка расхождения лент: показана ли, последнее расхождение (компас − гироскоп, градусы), прошлая поза для «неподвижен»
+  let holdWarn = { shown: false, value: null, sample: null };
 
   /* ====== Калибровочная машина состояний ====== */
   let calibState = 'calibrating';  // 'calibrating' | 'rendering'
@@ -1156,9 +1184,24 @@
      Сенсоры: две ленты DeviceOrientation.
      Лента с компасом (deviceorientationabsolute) отсчитывает курс от магнитного севера. Обычная лента
      (deviceorientation) идёт без компаса, её ноль курса случаен — калибровка по телу этот ноль убирает.
-     Углы берутся из ленты с компасом; не дала углов за ABSOLUTE_FEED_WAIT_MS — из обычной.
-     Какая лента работает, записано в sensorState.feed.
+     До калибровки картинку (и курс для калибровки) даёт лента с компасом; не дала углов за ABSOLUTE_FEED_WAIT_MS —
+     обычная. После «Зафиксировать» — лента режима удержания (holdMode): обычно лента без компаса.
+     Какая лента рисует картинку, записано в sensorState.feed; последние углы обеих — в feedAngles.
      ========================================================================== */
+  function takeAngles(evt) {
+    return { alpha: evt.alpha, beta: evt.beta || 0, gamma: evt.gamma || 0, absolute: evt.absolute === true, t: Date.now() };
+  }
+
+  /** Картинку рисует лента feed — с её последними углами; матрица кадра пересобирается с нынешней поправкой. */
+  function setPictureFeed(feed) {
+    if (feed !== sensorState.feed) {
+      sensorState.feed = feed;
+      var a = feedAngles[feed];
+      if (a) { applyOrientation(a.alpha, a.beta, a.gamma); return; }
+    }
+    refreshOrientationMatrix();
+  }
+
   function applyOrientation(alpha, beta, gamma) {
     sensorState.alpha = alpha;
     sensorState.beta = beta || 0;
@@ -1175,9 +1218,11 @@
 
   function onOrientationAbsolute(evt) {
     if (evt.alpha == null) return;
+    feedAngles.absolute = takeAngles(evt);
     if (sensorState.feed !== 'absolute') {
-      // У лент разный ноль курса: после «Зафиксировать» лента не меняется до новой калибровки.
-      if (sensorState.feed === 'relative' && calibState === 'rendering') return;
+      // У лент разный ноль курса: после «Зафиксировать» картинку ведёт лента режима удержания, и только кнопка
+      // режима (с поправкой этой ленты с того же нажатия) переводит её на другую.
+      if (calibState === 'rendering') return;
       sensorState.feed = 'absolute';
       if (sensorReady && calibState === 'calibrating') updateCalibButtons();
     }
@@ -1186,19 +1231,18 @@
 
   function onOrientationRelative(evt) {
     if (evt.alpha == null) return;
-    if (!relativeAngles) relativeAngles = { alpha: 0, beta: 0, gamma: 0 };
-    relativeAngles.alpha = evt.alpha;
-    relativeAngles.beta = evt.beta || 0;
-    relativeAngles.gamma = evt.gamma || 0;
+    if (evt.absolute === true) relativeIsCompass = true;
+    feedAngles.relative = takeAngles(evt);
     if (sensorState.feed === 'relative') applyOrientation(evt.alpha, evt.beta, evt.gamma);
     else if (sensorState.feed === null) adoptRelativeFeed();
   }
 
   /** Взять обычную ленту, если лента с компасом углов так и не дала, а обычная — дала. */
   function adoptRelativeFeed() {
-    if (sensorState.feed !== null || !relativeAngles || Date.now() < relativeAllowedAt) return;
+    var r = feedAngles.relative;
+    if (sensorState.feed !== null || !r || Date.now() < relativeAllowedAt) return;
     sensorState.feed = 'relative';
-    applyOrientation(relativeAngles.alpha, relativeAngles.beta, relativeAngles.gamma);
+    applyOrientation(r.alpha, r.beta, r.gamma);
   }
 
   /** Ответ браузера о доступе к ленте ориентации: 'granted', 'denied', 'prompt' или 'error' (сам вызов не удался). */
@@ -1264,7 +1308,8 @@
     window.removeEventListener('deviceorientation', onOrientationRelative);
     if (feedTimerId) { clearTimeout(feedTimerId); feedTimerId = null; }
     if (silenceTimerId) { clearTimeout(silenceTimerId); silenceTimerId = null; }
-    relativeAngles = null;
+    feedAngles = { absolute: null, relative: null };
+    relativeIsCompass = false;
   }
 
   /* ==========================================================================
@@ -1559,12 +1604,27 @@
    * углу alpha (alpha меняется и от наклона телефона вбок). Матрица собирается заново из нынешних углов датчика:
    * хранимая могла остаться от прошлой калибровки («Калиб.» обнуляет поправку, а матрица до нового события
    * датчика — прежняя). Склонение входит в курс и в матрицу кадра одинаково и сокращается.
-   * Одна формула для «Зафиксировать», живой разности в панели и подруливания по карте.
+   * Одна формула для «Зафиксировать» (поправки обеих лент), живой разности в панели, подруливания по карте и строки
+   * расхождения лент. feed — лента ('absolute' | 'relative'); без него — та, что рисует картинку.
    */
-  function sensorHeading() {
-    computeOrientationMatrix(sensorState.alpha - magneticDeclination, sensorState.beta, sensorState.gamma, headingMatrix);
+  function sensorHeading(feed) {
+    var s = feedNow(feed);
+    computeOrientationMatrix(s.alpha - magneticDeclination, s.beta, s.gamma, headingMatrix);
     var sensorAz = cameraAxisAzimuth(headingMatrix);
     return sensorAz;
+  }
+
+  /** Последние углы ленты: у той, что рисует картинку, — sensorState, у другой — feedAngles (null — углов не было). */
+  function feedNow(feed) {
+    return (!feed || feed === sensorState.feed) ? sensorState : feedAngles[feed];
+  }
+
+  /** Поправка курса: азимут цели минус курс оси камеры по ленте, к ±180°. */
+  function calibDelta(trueAzimuth, heading) {
+    var d = trueAzimuth - heading;
+    if (d > 180) d -= 360;
+    if (d < -180) d += 360;
+    return d;
   }
 
   /** Высота оси камеры над горизонтом, градусы: z оси камеры в мире = −m8. От поправки курса не зависит. */
@@ -1573,28 +1633,150 @@
   }
 
   /**
-   * Калибровка: ось камеры сейчас смотрит на азимут trueAzimuth. Поправка курса = trueAzimuth − курс оси камеры
-   * по датчику (sensorHeading), к ±180°. targetId — цель; у ориентира запоминается, где рисовать его метку.
+   * Калибровка: ось камеры сейчас смотрит на азимут trueAzimuth. Поправка курса каждой ленты = trueAzimuth − курс оси
+   * камеры по этой ленте (sensorHeading) в этот же миг, к ±180° (holdCalib). Дальше картинку ведёт лента режима
+   * удержания (chooseHold) со своей поправкой. targetId — цель; у ориентира запоминается, где рисовать его метку.
    */
   function applyCalibration(trueAzimuth, targetId) {
-    var sensorAz = sensorHeading();
-    calibrationDelta = trueAzimuth - sensorAz;
-    if (calibrationDelta > 180) calibrationDelta -= 360;
-    if (calibrationDelta < -180) calibrationDelta += 360;
+    var pre = sensorState.feed || 'absolute';        // лента, по которой калибровали (до калибровки)
+    var other = pre === 'absolute' ? 'relative' : 'absolute';
+    var calib = { absolute: null, relative: null, trueAzimuth: trueAzimuth, declination: magneticDeclination,
+      at: Date.now() };
+    calib[pre] = calibDelta(trueAzimuth, sensorHeading(pre));
+    if (feedAngles[other]) calib[other] = calibDelta(trueAzimuth, sensorHeading(other));
+    holdCalib = calib;
+    var feed = chooseHold(pre);
+    calibrationDelta = calib[feed];
+    setPictureFeed(feed);
 
     landmarkFix = null;
     if (targetId === 'landmark') {
       var a = assessLandmark(landmark, getGpsCoords());
       if (a.usable) {
+        sensorHeading(feed);        // матрица курса — по ленте, что теперь рисует картинку
         // метка ориентира — на его азимуте; высота — где был прицел (ось камеры) в момент нажатия
         landmarkFix = { azimuth: a.azimuth, elevation: cameraAxisElevation(headingMatrix), distance: a.distance };
       }
     }
 
     refreshOrientationMatrix();
+    resetHoldWarn();
     clearCelestialAvailTimer();
     setMagnifier(1);                // после «Зафиксировать» вид обычный
     enterRendering();
+  }
+
+  /* ==========================================================================
+     Удержание после калибровки: какая лента ведёт картинку, кнопка компаса, строка расхождения лент
+     ========================================================================== */
+  /** Можно ли держать картинку в режиме mode: у ленты есть поправка с нажатия; лента без компаса — без absolute. */
+  function holdAvailable(mode) {
+    if (!holdCalib) return false;
+    if (mode === 'gyro') return holdCalib.relative != null && !relativeIsCompass;
+    return holdCalib.absolute != null;
+  }
+
+  /** Режим удержания после «Зафиксировать» (holdMode, holdReason) → лента, что поведёт картинку. pre — лента калибровки. */
+  function chooseHold(pre) {
+    var gyroOk = holdAvailable('gyro');
+    var compassOk = holdAvailable('compass');
+    if (!gyroOk) holdReason = relativeIsCompass ? 'relative-absolute' : 'no-relative';
+    else holdReason = compassOk ? '' : 'no-compass';
+    if (gyroOk && (holdPref === 'gyro' || !compassOk)) {
+      holdMode = 'gyro';
+      return 'relative';
+    }
+    holdMode = 'compass';
+    return compassOk ? 'absolute' : pre;
+  }
+
+  /** Перевести картинку на ленту режима mode с её поправкой с того же нажатия «Зафиксировать». */
+  function applyHoldMode(mode) {
+    var feed = mode === 'gyro' ? 'relative' : 'absolute';
+    holdMode = mode;
+    calibrationDelta = holdCalib[feed];
+    setPictureFeed(feed);
+    updateHoldUi();
+  }
+
+  /** Кнопка «🧭 К компасу» / «Без компаса»: выбор держится до выхода из AR. */
+  function onHoldBtnClick() {
+    if (calibState !== 'rendering' || !holdMode) return;
+    var want = holdMode === 'gyro' ? 'compass' : 'gyro';
+    if (!holdAvailable(want)) return;
+    holdPref = want;
+    applyHoldMode(want);
+  }
+
+  function resetHoldWarn() {
+    holdWarn = { shown: false, value: null, sample: null };
+    showHoldWarn();
+  }
+
+  /**
+   * Строка расхождения лент (Р2.7): курс оси камеры по ленте с компасом и по ленте без компаса, каждый со своей
+   * поправкой с нажатия, — на сколько прыгнула бы картинка при переходе на другую ленту. Сверяется раз в такт (1 с) и
+   * только если ось камеры (по ленте без компаса) за такт сдвинулась меньше HOLD_STILL_DEG. Показать — от
+   * HOLD_WARN_ON_DEG, снять — ниже HOLD_WARN_OFF_DEG.
+   */
+  function updateHoldWarn() {
+    var w = holdWarn;
+    if (calibState !== 'rendering' || !holdAvailable('gyro') || !holdAvailable('compass') ||
+        !feedNow('absolute') || !feedNow('relative')) {
+      if (w.shown || w.sample) resetHoldWarn();
+      return;
+    }
+    var now = Date.now();
+    if (w.sample && now - w.sample.t < HOLD_SAMPLE_MS) return;
+    var hA = sensorHeading('absolute') + holdCalib.absolute;
+    var hR = sensorHeading('relative') + holdCalib.relative;
+    var eR = cameraAxisElevation(headingMatrix);
+    var prev = w.sample;
+    w.sample = { t: now, az: hR, el: eR };
+    // телефон поворачивают — сверку пропустить: события двух лент приходят в разные моменты
+    if (!prev || Math.abs(wrap180(hR - prev.az)) >= HOLD_STILL_DEG || Math.abs(eR - prev.el) >= HOLD_STILL_DEG) return;
+    var d = wrap180(hA - hR);
+    w.value = d;
+    if (!w.shown && Math.abs(d) >= HOLD_WARN_ON_DEG) w.shown = true;
+    else if (w.shown && Math.abs(d) < HOLD_WARN_OFF_DEG) w.shown = false;
+    showHoldWarn();
+  }
+
+  function showHoldWarn() {
+    if (!elHoldWarn) return;
+    var w = holdWarn;
+    var show = calibState === 'rendering' && !!holdMode && w.shown && w.value != null;
+    elHoldWarn.hidden = !show;
+    if (!show) return;
+    var n = formatDeg(Math.abs(w.value));
+    elHoldWarn.textContent = holdMode === 'compass'
+      ? 'Гироскоп расходится с картинкой на ' + n + ': картинка по компасу может ошибаться. «Без компаса» или ↻ Калиб.'
+      : 'Компас расходится с картинкой на ' + n + ' — картинку держит гироскоп. Если метки ушли с предметов — ↻ Калиб.';
+  }
+
+  /** Строка режима и кнопка компаса: видны только после калибровки. */
+  function updateHoldUi() {
+    if (!elHoldRow) return;
+    var show = calibState === 'rendering' && !!holdMode;
+    elHoldRow.hidden = !show;
+    if (show) {
+      var text, btn = '';
+      if (holdMode === 'gyro') {
+        text = holdReason === 'no-compass' ? 'Удержание: гироскоп (компас не отвечает)' : 'Удержание: гироскоп';
+        if (holdAvailable('compass')) btn = '🧭 К компасу';
+      } else if (holdAvailable('gyro')) {
+        text = 'Удержание: компас';
+        btn = 'Без компаса';
+      } else {
+        text = 'Удержание: компас — без компаса недоступно на этом телефоне';
+      }
+      if (elHoldText) elHoldText.textContent = text;
+      if (elHoldBtn) {
+        elHoldBtn.hidden = !btn;
+        elHoldBtn.textContent = btn;
+      }
+    }
+    showHoldWarn();
   }
 
   function onFixCalibration() {
@@ -1842,6 +2024,7 @@
     calibState = 'rendering';
     showCalibPanel(false);
     updateCalibCrosshair();
+    updateHoldUi();
 
     if (!renderingStarted) {
       startRendering();
@@ -1875,6 +2058,21 @@
 
     calibrationDelta = 0;
     calibState = 'calibrating';
+    // До калибровки — как до задачи 5-07: курс и живую разность даёт лента с компасом (если у неё были углы). Углы
+    // берутся её последние; матрица кадра до нового события датчика остаётся прежней — курс калибровки собирает свою.
+    var abs = feedAngles.absolute;
+    if (sensorState.feed !== 'absolute' && abs) {
+      sensorState.feed = 'absolute';
+      sensorState.alpha = abs.alpha;
+      sensorState.beta = abs.beta;
+      sensorState.gamma = abs.gamma;
+      sensorState.timestamp = abs.t;
+    }
+    holdCalib = null;
+    holdMode = null;
+    holdReason = '';
+    resetHoldWarn();
+    updateHoldUi();
     selectedCalibTarget = null;
     landmarkFix = null;
     setMagnifier(1);
@@ -1939,6 +2137,7 @@
       updateCalibButtons();
     } else {
       refreshLandmarkFix();
+      updateHoldWarn();
     }
 
     recomputePositions();
@@ -2321,6 +2520,7 @@
     if (elSoundToggle) elSoundToggle.addEventListener('click', onSoundToggleClick);
     if (elCalibFixBtn) elCalibFixBtn.addEventListener('click', onFixCalibration);
     if (elRecalibBtn) elRecalibBtn.addEventListener('click', triggerRecalibration);
+    if (elHoldBtn) elHoldBtn.addEventListener('click', onHoldBtnClick);
     calibTargetButtons.forEach(function (btn) { btn.addEventListener('click', onSelectCalibTarget); });
     if (elCalibLandmarkEdit) elCalibLandmarkEdit.addEventListener('click', onLandmarkEditClick);
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.addEventListener('click', onLandmarkSteerClick);
@@ -2339,6 +2539,7 @@
     if (elSoundToggle) elSoundToggle.removeEventListener('click', onSoundToggleClick);
     if (elCalibFixBtn) elCalibFixBtn.removeEventListener('click', onFixCalibration);
     if (elRecalibBtn) elRecalibBtn.removeEventListener('click', triggerRecalibration);
+    if (elHoldBtn) elHoldBtn.removeEventListener('click', onHoldBtnClick);
     calibTargetButtons.forEach(function (btn) { btn.removeEventListener('click', onSelectCalibTarget); });
     if (elCalibLandmarkEdit) elCalibLandmarkEdit.removeEventListener('click', onLandmarkEditClick);
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.removeEventListener('click', onLandmarkSteerClick);
@@ -2382,6 +2583,10 @@
     elCalibLandmarkEdit = document.getElementById('arCalibLandmarkEdit');
     elCalibLandmarkSteer = document.getElementById('arCalibLandmarkSteer');
     elRecalibBtn = document.getElementById('arRecalibBtn');
+    elHoldRow = document.getElementById('arHoldRow');
+    elHoldText = document.getElementById('arHoldText');
+    elHoldBtn = document.getElementById('arHoldBtn');
+    elHoldWarn = document.getElementById('arHoldWarn');
     elArGpsIndicator = document.getElementById('arGpsIndicator');
     elArGpsCoords = document.getElementById('arGpsCoords');
     elArGpsSrc = document.getElementById('arGpsSrc');
@@ -2417,7 +2622,15 @@
     sensorState = { alpha: 0, beta: 0, gamma: 0, feed: null, timestamp: 0 };
     sensorReady = false;
     sensorAccess = 'pending';
-    relativeAngles = null;
+    feedAngles = { absolute: null, relative: null };
+    relativeIsCompass = false;
+    // удержание: до калибровки режима нет; выбор кнопкой компаса от прошлого входа не остаётся
+    holdCalib = null;
+    holdMode = null;
+    holdReason = '';
+    holdPref = 'gyro';
+    resetHoldWarn();
+    updateHoldUi();
     orbitsState = 'idle';
     selectedCalibTarget = null;
     soundEnabled = false;
@@ -2537,6 +2750,12 @@
     calibState = 'calibrating';
     selectedCalibTarget = null;
     landmarkFix = null;
+    holdCalib = null;
+    holdMode = null;
+    holdReason = '';
+    holdPref = 'gyro';
+    resetHoldWarn();
+    updateHoldUi();
     updateCalibCrosshair();
     if (elCalibDelta) elCalibDelta.hidden = true;
     if (elCalibLandmarkRow) elCalibLandmarkRow.hidden = true;
@@ -2556,6 +2775,32 @@
     getFocusedId: function () { return focusedNoradId; },
     setFocus: setFocus,
     getSensorState: function () { return sensorState; },
+    // только для чтения (задача 5-07): удержание после калибровки. mode — 'gyro' | 'compass' | null (до калибровки),
+    // pref — выбор кнопкой, reason — почему кнопки нет, feed — лента картинки; available — можно ли каждый режим;
+    // calib — поправки обеих лент с нажатия «Зафиксировать» (градусы, к ±180°; null — у ленты не было углов), азимут цели,
+    // склонение и время нажатия; feeds — последние углы каждой ленты, absolute события и курс оси камеры по ним (без
+    // поправки и склонения, 0…360); relativeIsCompass — обычная лента пришла с absolute = true; warn — строка расхождения
+    // лент: показана ли, последнее расхождение «компас − гироскоп» (градусы), пороги
+    getHold: function () {
+      var feeds = {};
+      ['absolute', 'relative'].forEach(function (f) {
+        var a = feedNow(f);
+        if (!a || (f !== sensorState.feed && !feedAngles[f])) { feeds[f] = null; return; }
+        var m = new Float64Array(9);
+        computeOrientationMatrix(a.alpha, a.beta, a.gamma, m);
+        var src = feedAngles[f];
+        feeds[f] = { alpha: a.alpha, beta: a.beta, gamma: a.gamma, absolute: src ? src.absolute : null,
+          t: src ? src.t : null, heading: cameraAxisAzimuth(m), elevation: cameraAxisElevation(m) };
+      });
+      return {
+        mode: holdMode, pref: holdPref, reason: holdReason, feed: sensorState.feed, calibState: calibState,
+        available: { gyro: holdAvailable('gyro'), compass: holdAvailable('compass') },
+        calib: holdCalib ? Object.assign({}, holdCalib) : null,
+        feeds: feeds,
+        relativeIsCompass: relativeIsCompass,
+        warn: { shown: holdWarn.shown, value: holdWarn.value, onDeg: HOLD_WARN_ON_DEG, offDeg: HOLD_WARN_OFF_DEG }
+      };
+    },
     // только для чтения: цели калибровки сейчас — [{ id, sky, azimuth, elevation, available, … }]
     getCalibTargets: getCalibTargetStates,
     // только для чтения: выбранный ориентир (копия) и где после калибровки по нему рисуется его метка

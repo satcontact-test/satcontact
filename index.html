@@ -227,6 +227,12 @@
           <span class="gps-status__age" id="arGpsAge"></span>
           <button type="button" class="gps-status__net-btn" id="arGpsNetBtn">↻ Сеть</button>
         </div>
+        <!-- После калибровки: чем держится картинка (гироскоп или компас) и кнопка перехода; строка расхождения лент -->
+        <div id="arHoldRow" class="ar-view__hud-row ar-view__hold" hidden>
+          <span id="arHoldText" class="ar-view__hold-text">Удержание: гироскоп</span>
+          <button type="button" id="arHoldBtn" class="ar-view__hold-btn">&#129517; К компасу</button>
+        </div>
+        <p id="arHoldWarn" class="ar-view__hold-warn" hidden></p>
         <div id="arTelemetryRow" class="ar-view__hud-row ar-view__hud-telemetry" hidden>
           <span id="arTelAz">АЗ: ---°</span>
           <span id="arTelEl">ЭЛ: ---°</span>
