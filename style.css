@@ -1801,6 +1801,43 @@ body {
   display: none !important;
 }
 
+/* --- Лупа при показе спутников (RENDERING, 5-24): «🔍 1×» → 2× → 4× в правой панели --- */
+.ar-view__view-zoom-btn {
+  width: 60px;
+  height: 60px;
+  padding: 0;
+  font-size: 0.9375rem;
+  font-family: var(--font-sans);
+  line-height: 1.1;
+  color: rgba(255, 255, 255, 0.9);
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 50%;
+  cursor: pointer;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.ar-view__view-zoom-btn:hover,
+.ar-view__view-zoom-btn:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.ar-view__view-zoom-btn.active {
+  background: rgba(82, 136, 193, 0.45);
+  border-color: var(--accent);
+}
+
+.ar-view__view-zoom-btn[hidden] {
+  display: none !important;
+}
+
 /* ---------- Правая панель: повторная калибровка и звук ---------- */
 .ar-view__panel-right {
   position: absolute;
@@ -1841,6 +1878,33 @@ body {
 
 .ar-view__sound-btn.muted {
   opacity: 0.5;
+}
+
+/* Телефон боком (низкое окно): правая панель — под верхней панелью и плотнее, чтобы три её кнопки не заходили на строки
+   нижнего HUD (удержание, предупреждения 5-21 и 5-23, АЗ/ЭЛ, GPS) — 5-24, замер прибора «AR на ПК» viewzoom-layout.
+   Блок стоит после базовых правил панели и кнопок: вес у правил одинаковый, действует то, что ниже по файлу. */
+@media (max-height: 520px) {
+  .ar-view__panel-right {
+    top: calc(52px + var(--safe-top));
+    transform: none;
+    gap: 8px;
+  }
+
+  .ar-view__recalib-btn,
+  .ar-view__view-zoom-btn,
+  .ar-view__sound-btn {
+    width: 48px;
+    height: 48px;
+  }
+
+  .ar-view__recalib-btn,
+  .ar-view__view-zoom-btn {
+    font-size: 0.8125rem;
+  }
+
+  .ar-view__sound-btn {
+    font-size: 1.375rem;
+  }
 }
 
 /* ---------- Нижний HUD ---------- */

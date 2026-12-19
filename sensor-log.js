@@ -38,6 +38,10 @@
  * (без поправки калибровки), какая лента рисует картинку и состояние своего гироскопа; события: старт своего гироскопа
  * (его поза), скачок ленты без компаса (переключение), сверка осей, потеря позы, учение ухода. По этому разделу свой
  * гироскоп складывается заново (tools/stage5/sv-checks/task-5-23/scripts/regyro.js). Мест, целей и времени суток в нём нет.
+ * С задачи 5-24 — раздел zoom сохранённого файла (arLog.zoom()): лупа AR во времени. На каждом шаге непрерывной записи
+ * сверяется лупа сайта (SatContactAr.getCamera().zoom): ступень, зум камеры по настройке дорожки, запрошенный зум камеры,
+ * увеличение на экране, работает ли зум камеры; первый шаг после входа в AR и каждая перемена — событие с t и n строки
+ * записи. Мест, целей и времени суток в нём нет. «Снимок» учитывает увеличение картинки на экране (лупа 4×).
  *
  * Без консоли: если тег скрипта дописан в копию (make_copy.py --inject-log), открыть на телефоне адрес
  * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Камера» (опыт 5-10), «Сохранить». То же из консоли:
@@ -254,6 +258,46 @@
     };
   }
 
+  /* ---------- раздел zoom (задача 5-24): лупа AR во времени ----------
+   * На каждом шаге непрерывной записи (AR открыт) читается SatContactAr.getCamera().zoom; первый шаг после входа в AR и
+   * каждая перемена — событие { t, n, kind, m, c, cr, s, z, sup }: t и n — как у строки записи этого шага; kind — 'open'
+   * (первый шаг после входа) | 'change'; m — ступень лупы (1, 2, 4); c — зум камеры по настройке дорожки, во сколько раз от
+   * исходного; cr — запрошенный зум камеры (c ≠ cr — камера ещё не приняла); s — увеличение картинки на экране; z — всего (с
+   * ним рисуются метки); sup — 1 зум камеры работает, 0 — нет (у камеры его нет или отказ). Числа до 0,01. На коде без
+   * лупы событий нет. */
+  var zoomLog = { events: [], prev: null, open: false };
+  function zoomNow() {
+    var z = null;
+    try { var c = window.SatContactAr && window.SatContactAr.getCamera ? window.SatContactAr.getCamera() : null; z = c && c.zoom ? c.zoom : null; } catch (err) { z = null; }
+    if (!z) return null;
+    return { m: z.magnifier, c: r2(z.camera), cr: z.cameraRequested != null ? r2(z.cameraRequested) : null, s: r2(z.screen),
+             z: r2(z.total), sup: z.cameraZoomSupported ? 1 : 0 };
+  }
+  /** Шаг раздела zoom (зовёт trackStep, когда AR открыт, до записи строки шага): событие при входе и при перемене. */
+  function zoomStep(now) {
+    var cur = zoomNow();
+    if (!cur) return;
+    var p = zoomLog.prev, first = !zoomLog.open;
+    zoomLog.open = true;
+    if (!first && p && ['m', 'c', 'cr', 's', 'z', 'sup'].every(function (k) { return p[k] === cur[k]; })) return;
+    zoomLog.prev = cur;
+    var ev = { t: now - track.t0, n: track.written, kind: first ? 'open' : 'change' };
+    Object.keys(cur).forEach(function (k) { ev[k] = cur[k]; });
+    zoomLog.events.push(ev);
+    if (zoomLog.events.length > TRACK_EVENTS_MAX) zoomLog.events.shift();
+  }
+  /** Раздел zoom как он ляжет в файл. */
+  function zoomData() {
+    return {
+      version: 1, stepMs: TRACK_STEP_MS,
+      about: 'лупа AR: событие на первом шаге после входа в AR (kind open) и при каждой перемене (change); t, n — как у ' +
+        'строки track этого шага; m — ступень лупы; c — зум камеры по настройке дорожки (во сколько раз от исходного); cr — ' +
+        'запрошенный зум камеры (c не равен cr — камера ещё не приняла); s — увеличение картинки на экране; z — всего, с ним ' +
+        'рисуются метки; sup — 1 зум камеры работает, 0 нет',
+      events: zoomLog.events.slice()
+    };
+  }
+
   /** Привязка к записи: время от её начала и число уже записанных строк (следующая строка получит этот номер). */
   function trackRef() {
     return track.t0 == null ? null : { t: Date.now() - track.t0, n: track.written };
@@ -281,10 +325,12 @@
       track.open = open;
       if (open && track.t0 == null) track.t0 = now;
       trackEvent(open ? 'ar-open' : 'ar-close');
+      if (!open) zoomLog.open = false;          // 5-24: следующий вход — снова событие open раздела zoom
     }
     var st = track.step;
     track.step = newStep();
     if (!open) return;
+    zoomStep(now);                  // 5-24: лупа — событие с номером строки этого шага
     var a = abs.length ? abs[abs.length - 1] : null, r = rel.length ? rel[rel.length - 1] : null;
     var h = null;
     try { h = window.SatContactAr && window.SatContactAr.getHold ? window.SatContactAr.getHold() : null; } catch (err) { h = null; }
@@ -491,6 +537,8 @@
                      fovLongDeg: params.fovLongDeg, streamWidth: params.streamWidth, streamHeight: params.streamHeight,
                      focalPx: view ? view.focalPx : null, viewWidth: view ? view.width : null, viewHeight: view ? view.height : null,
                      matrix: m ? Array.prototype.slice.call(m) : null, satellites: (params.satellites || []).length,
+                     // 5-24: во сколько раз картинка кадра крупнее обычной (лупа: зум камеры × увеличение на экране)
+                     zoom: params.zoom > 0 ? params.zoom : 1,
                      // с 5-06: метка ориентира этого кадра — { azimuth, elevation, x, y, visible } в px холста
                      landmarkScreen: r.getLandmark ? r.getLandmark() : null };
         if (tap.pendingSnap) { var job = tap.pendingSnap; tap.pendingSnap = null; job(composite()); }
@@ -537,7 +585,8 @@
       out.arCameraAz = r3(az);
       out.arCameraEl = r3(Math.asin(clamp1(-mm[8])) * RAD);
       out.camera = { fovLongDeg: tap.last.fovLongDeg, stream: [tap.last.streamWidth, tap.last.streamHeight],
-                     focalPx: r3(tap.last.focalPx), view: [tap.last.viewWidth, tap.last.viewHeight] };
+                     focalPx: r3(tap.last.focalPx), view: [tap.last.viewWidth, tap.last.viewHeight],
+                     zoom: r3(tap.last.zoom), magnifier: zoomNow() };   // 5-24: лупа кадра (фокус уже × zoom) и её состояние
       out.feed = window.SatContactAr && window.SatContactAr.getSensorState ? window.SatContactAr.getSensorState().feed : null;
       out.satellitesInFrame = tap.last.satellites;
       // Матрица кадра AR (Rᵀ, построчно) и место метки ориентира на экране — по ним начальник считает настоящий угол
@@ -578,6 +627,17 @@
     return out;
   }
 
+  /** Увеличение видео на экране (лупа, transform: scale вокруг центра): 1 — без увеличения. */
+  function videoScreenScale(v) {
+    var k = NaN;
+    try {
+      var m = /^matrix\(([^,]+),/.exec(getComputedStyle(v).transform || '');
+      if (m) k = parseFloat(m[1]);
+    } catch (err) { k = NaN; }
+    if (!(k > 0)) { var m2 = /scale\(([^)]+)\)/.exec((v.style && v.style.transform) || ''); k = m2 ? parseFloat(m2[1]) : 1; }
+    return k > 0 && isFinite(k) ? k : 1;
+  }
+
   function composite() {
     var c2 = document.getElementById('arCanvas');
     var cg = document.getElementById('arCanvasGL');
@@ -592,6 +652,7 @@
     try {
       if (v && v.videoWidth) {
         var s = Math.max(out.width / v.videoWidth, out.height / v.videoHeight);   // как object-fit: cover
+        s *= videoScreenScale(v);   // 5-24: лупа увеличивает картинку на экране вокруг центра (transform: scale)
         var dw = v.videoWidth * s, dh = v.videoHeight * s;
         ctx.drawImage(v, (out.width - dw) / 2, (out.height - dh) / 2, dw, dh);
       }
@@ -671,8 +732,10 @@
   }
 
   async function data() {
-    return { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state(), track: trackData(),
+    var d = { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state(), track: trackData(),
              gyro: gyroData() };
+    d.zoom = zoomData();            // 5-24: лупа во времени
+    return d;
   }
 
   // Сохранить файлом на самом телефоне (тестовый сайт в интернете: сервера serve.py нет)
@@ -1023,6 +1086,12 @@
         (ow.driftN ? ', уход ' + f1(ow.drift) + ' °/мин' : '') + (ow.relN ? ', лента ' + f1(ow.relDrift) + ' °/мин' : '') +
         (ow.jumps ? ', скачков ' + ow.jumps : ''));
     }
+    // 5-24: лупа — ступень, зум камеры по дорожке и увеличение на экране (только когда лупа не 1× или камера не в 1×)
+    var zl = zoomNow();
+    if (zl && (zl.m > 1 || zl.c !== 1 || zl.s !== 1)) {
+      lines.push('лупа ' + zl.m + '× (камера ' + String(zl.c).replace('.', ',') + '×' + (zl.cr != null && zl.cr !== zl.c ? ' → ' + String(zl.cr).replace('.', ',') : '') +
+        ', экран ' + String(zl.s).replace('.', ',') + '×' + (zl.sup ? '' : ', зум камеры не работает') + ')');
+    }
     if (track.t0 != null) lines.push('запись ' + Math.round(track.size * TRACK_STEP_MS / 1000) + ' с');
     if (st.arCorrection != null) {
       lines.push('поправка AR ' + f1(st.arCorrection) + '°');
@@ -1043,11 +1112,13 @@
     camera: cameraProbe, _parseJpegExif: parseJpegExif, _exifFov: exifFov,
     track: trackData,
     gyro: gyroData,
+    zoom: zoomData,
     json: function () { return lastJson || JSON.stringify({ marks: marks, records: records }, null, 1); },
     clear: function () {
       marks.length = 0; records.length = 0;
       track.head = 0; track.size = 0; track.written = 0; track.events = []; track.t0 = track.open ? Date.now() : null;
       gyro.head = 0; gyro.size = 0; gyro.written = 0; gyro.events = []; gyro.step = []; gyro.prev = null;
+      zoomLog.events = []; zoomLog.prev = null; zoomLog.open = false;
       return 'очищено';
     },
     _derive: derive

@@ -208,7 +208,7 @@
         <p id="arCalibSensorStatus" class="ar-view__calib-sensor-status">Ожидание GPS&#8230;</p>
         <p id="arCalibFeedNote" class="ar-view__calib-panel-note" hidden>Компас не отвечает — направление держит гироскоп. Если метки уплывут, откалибруйте заново.</p>
         <div class="ar-view__calib-actions">
-          <!-- Лупа на время калибровки: 1× → 2× → 4× (зум камеры до 2×, дальше — увеличение на экране) -->
+          <!-- Лупа калибровки: 1× → 2× → 4× (зум камеры до 2×, дальше — увеличение на экране); при показе — #arZoomBtn -->
           <button type="button" id="arCalibZoomBtn" class="ar-view__zoom-btn" aria-label="Лупа">&#128269; 1&#215;</button>
           <button type="button" id="arCalibFixBtn" class="ar-view__calib-fix-btn" disabled>Зафиксировать</button>
         </div>
@@ -216,6 +216,8 @@
 
       <div class="ar-view__panel-right">
         <button type="button" id="arRecalibBtn" class="ar-view__recalib-btn" hidden aria-label="Калибровка">&#8635; Калиб.</button>
+        <!-- Лупа при показе спутников (после «Зафиксировать»): 1× → 2× → 4×, та же ступень, что у лупы панели калибровки -->
+        <button type="button" id="arZoomBtn" class="ar-view__view-zoom-btn" hidden aria-label="Лупа">&#128269; 1&#215;</button>
         <button type="button" id="arSoundToggle" class="ar-view__sound-btn" aria-label="Звук">&#128264;</button>
       </div>
 

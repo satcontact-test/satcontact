@@ -32,8 +32,9 @@
   // «camera2 N, …»), «Camera N, Facing back, Orientation 90» (Firefox). Метки другого вида — выбор не трогается.
   const BACK_CAMERA_LABEL_RE = /^camera2?\s*(\d+),\s*facing back(?:,\s*orientation\s*\d+)?$/i;
   const CAMERA_STORE_KEY = 'satcontact_ar_camera';   // главная задняя камера прошлого входа: { deviceId, label }
-  // Лупа на время калибровки: ступени увеличения. Зум самой камеры — не больше CAMERA_ZOOM_MAX (на Samsung с 3× телефон
-  // может переключить объектив, и центр кадра сдвинется), остальное — увеличение картинки на экране вокруг центра.
+  // Лупа — в панели калибровки и после «Зафиксировать», при показе спутников (5-24): ступени увеличения. Зум самой камеры —
+  // не больше CAMERA_ZOOM_MAX (на Samsung с 3× телефон может переключить объектив, и центр кадра сдвинется), остальное —
+  // увеличение картинки на экране вокруг центра.
   const MAGNIFIER_STEPS = [1, 2, 4];
   const CAMERA_ZOOM_MAX = 2;
   const CELESTIAL_ELEVATION_THRESHOLD = 1;
@@ -163,7 +164,8 @@
   let elJerkWarn;                   // строка защиты от рывков: «после резкого поворота метки могли сбиться»
   let elDriftRow, elDriftText, elQuickRecalBtn;   // 5-23: «точность падает» и быстрая перекалибровка на ту же цель
   let elArGpsIndicator, elArGpsCoords, elArGpsSrc, elArGpsAge, elArGpsNetBtn;
-  let magnifierButtons = [];        // кнопка лупы в панели калибровки
+  let magnifierButtons = [];        // кнопки лупы: в панели калибровки и при показе спутников (одна ступень на обе)
+  let elViewZoomBtn;                // 5-24: лупа при показе спутников — в правой панели, видна после «Зафиксировать»
 
   /* ====== Состояние ====== */
   let active = false;
@@ -1325,9 +1327,13 @@
   }
 
   /* ==========================================================================
-     Лупа на время калибровки: зум камеры (если он есть, до CAMERA_ZOOM_MAX) и увеличение картинки на экране вокруг
-     центра. Курс калибровки от лупы не зависит: центр кадра и датчики те же. Метки и линии, если они видны при лупе,
-     считаются с фокусом × увеличение (currentZoom).
+     Лупа: зум камеры (если он есть, до CAMERA_ZOOM_MAX) и увеличение картинки на экране вокруг центра. Курс калибровки от
+     лупы не зависит: центр кадра и датчики те же. Метки, линии и метка ориентира считаются с фокусом × увеличение
+     (currentZoom); звуковой прицел — по углу между осью камеры и спутником (computeAimingAngularErrorDeg), от лупы не
+     зависит. Кнопки две, ступень одна: в панели калибровки и при показе спутников (5-24, правая панель).
+     Где лупа сбрасывается к 1× (5-24): «Зафиксировать» в панели (найти спутники — обзор), «↻ Калиб.», выход из AR и новая
+     камера (onCameraReady). Где остаётся: быстрая перекалибровка «↻ <цель>» (ею и наводились на цель), фокус и «ВСЕ»,
+     кнопка компаса, предупреждения 5-21 и 5-23, поворот экрана, отказ зума камеры (дальше — только на экране).
      ========================================================================== */
   function setMagnifier(k) {
     magnifier = MAGNIFIER_STEPS.indexOf(k) >= 0 ? k : 1;
@@ -1361,8 +1367,9 @@
   /** Во сколько раз картинка на экране крупнее обычной: зум камеры (по настройкам дорожки) × увеличение на экране. */
   function currentZoom() {
     var cam = 1;
-    if (zoomState.supported) {
-      // настройка дорожки меняется, когда камера приняла зум: до того картинка ещё прежняя
+    if (cameraStream) {
+      // настройка дорожки меняется, когда камера приняла зум: до того картинка ещё прежняя. 5-24: читается и после отказа
+      // зума (zoomState.supported = false) — если камера всё же осталась в прежнем зуме, метки идут за картинкой
       var z = trackSettings(videoTrack(cameraStream)).zoom;
       if (z > 0 && zoomState.base > 0) cam = z / zoomState.base;
     }
@@ -2244,6 +2251,8 @@
   function showCalibPanel(visible) {
     if (elCalibPanel) elCalibPanel.hidden = !visible;
     if (elRecalibBtn) elRecalibBtn.hidden = visible;
+    // 5-24: лупа при показе — вместе с «↻ Калиб.»: в панели калибровки своя кнопка лупы
+    if (elViewZoomBtn) elViewZoomBtn.hidden = visible;
   }
 
   function clearCelestialAvailTimer() {
@@ -2439,7 +2448,12 @@
     resetHoldWarn();
     resetJerk();                    // новая калибровка снимает защиту от рывков
     clearCelestialAvailTimer();
-    setMagnifier(1);                // после «Зафиксировать» вид обычный
+    // 5-24: быстрая перекалибровка «↻ <цель>» при показе лупу не трогает — ею и наводились на цель; «Зафиксировать» в панели
+    // (и подруливание по карте) — к обычному виду
+    var keepMagnifier = calibState === 'rendering';
+    if (!keepMagnifier) {
+      setMagnifier(1);                // после «Зафиксировать» вид обычный
+    }
     if (calibState === 'rendering') updateHoldUi();   // быстрая перекалибровка: AR уже рисует, циклы уже идут
     else enterRendering();
   }
@@ -2889,7 +2903,7 @@
     updateHoldUi();
     selectedCalibTarget = null;
     landmarkFix = null;
-    setMagnifier(1);
+    setMagnifier(1);                // «↻ Калиб.»: калибровка заново — с обычного вида (лупа панели — «🔍 1×»)
     updateCalibCrosshair();
     showCalibPanel(true);
     updateCalibTargetsAvailability();
@@ -3415,7 +3429,8 @@
     elArGpsSrc = document.getElementById('arGpsSrc');
     elArGpsAge = document.getElementById('arGpsAge');
     elArGpsNetBtn = document.getElementById('arGpsNetBtn');
-    magnifierButtons = [document.getElementById('arCalibZoomBtn')].filter(Boolean);
+    elViewZoomBtn = document.getElementById('arZoomBtn');
+    magnifierButtons = [document.getElementById('arCalibZoomBtn'), elViewZoomBtn].filter(Boolean);
   }
 
   function startRendering() {
@@ -3674,7 +3689,7 @@
     getCamera: function () {
       var u = storedFov();
       var cz = 1;
-      if (zoomState.supported) {
+      if (cameraStream) {           // как в currentZoom: по настройке дорожки
         var z = trackSettings(videoTrack(cameraStream)).zoom;
         if (z > 0 && zoomState.base > 0) cz = z / zoomState.base;
       }
@@ -3689,7 +3704,10 @@
         streamHeight: elVideo ? elVideo.videoHeight : 0,
         label: cameraLabel(),
         choice: cameraInfo ? JSON.parse(JSON.stringify(cameraInfo)) : null,
+        // лупа: ступень; зум камеры по настройке дорожки и запрошенный (во сколько раз от исходного; разные — камера ещё
+        // не приняла), увеличение на экране, всего (метки — с ним)
         zoom: { magnifier: magnifier, camera: cz, screen: zoomState.screen || 1, total: currentZoom(),
+          cameraRequested: zoomState.base > 0 ? zoomState.requested / zoomState.base : 1,
           cameraZoomSupported: zoomState.supported, cameraZoomMax: zoomState.max, cameraZoomLimit: CAMERA_ZOOM_MAX }
       };
     }
