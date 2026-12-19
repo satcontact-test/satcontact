@@ -235,6 +235,11 @@
         </div>
         <p id="arJerkWarn" class="ar-view__hold-warn ar-view__jerk-warn" hidden></p>
         <p id="arHoldWarn" class="ar-view__hold-warn" hidden></p>
+        <!-- Картинку ведёт свой гироскоп: «точность падает» и перекалибровка одним нажатием на цель последней калибровки -->
+        <div id="arDriftRow" class="ar-view__hud-row ar-view__drift" hidden>
+          <span id="arDriftText" class="ar-view__drift-text">Точность падает</span>
+          <button type="button" id="arQuickRecalBtn" class="ar-view__hold-btn" hidden>&#8635; Солнце</button>
+        </div>
         <div id="arTelemetryRow" class="ar-view__hud-row ar-view__hud-telemetry" hidden>
           <span id="arTelAz">АЗ: ---°</span>
           <span id="arTelEl">ЭЛ: ---°</span>

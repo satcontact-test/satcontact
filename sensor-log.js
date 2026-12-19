@@ -33,6 +33,11 @@
  * 20 минут. Отметки, калибровки, «↻ Калиб.», кнопка компаса и срабатывание защиты привязаны к записи: track.events и
  * поле trackAt у отметки — время от начала записи и номер строки. Места, целей калибровки и времени суток в записи нет.
  * Разбор рывков — tasks/5-21-work/jerks.js.
+ * С задачи 5-23 — раздел gyro сохранённого файла (arLog.gyro()): рядом с каждой строкой непрерывной записи — все события
+ * devicemotion этого шага (rotationRate: alpha, beta, gamma и время события до 0,1 мс), курс своего гироскопа сайта
+ * (без поправки калибровки), какая лента рисует картинку и состояние своего гироскопа; события: старт своего гироскопа
+ * (его поза), скачок ленты без компаса (переключение), сверка осей, потеря позы, учение ухода. По этому разделу свой
+ * гироскоп складывается заново (tools/stage5/sv-checks/task-5-23/scripts/regyro.js). Мест, целей и времени суток в нём нет.
  *
  * Без консоли: если тег скрипта дописан в копию (make_copy.py --inject-log), открыть на телефоне адрес
  * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Камера» (опыт 5-10), «Сохранить». То же из консоли:
@@ -153,6 +158,100 @@
     var w = Math.sqrt(sum);
     track.step.nm++;
     if (track.step.w == null || w > track.step.w) track.step.w = w;
+    if (n === 3) gyroMotion(e, r);
+  }
+
+  /* ---------- раздел gyro (задача 5-23): rotationRate целиком и свой гироскоп сайта ----------
+   * Пока открыт AR, к каждой строке непрерывной записи — строка gyro с тем же t: oh — курс оси камеры своего гироскопа
+   * сайта без поправки калибровки (SatContactAr.getHold().own.heading), pf — лента картинки (0 — нет, 1 — без компаса,
+   * 2 — с компасом, 3 — свой гироскоп), st — состояние своего гироскопа (сумма: 1 идёт, 2 оси сошлись, 4 оси не сошлись,
+   * 8 поза потеряна, 16 подсказка «точность падает» на экране, 32 ведёт с каждой калибровки), rr — события devicemotion
+   * шага: «T a b g» через «;», T — время события (event.timeStamp, без него — Date.now()) от первого события записи в
+   * десятых долях мс; у первого события шага — полное, у следующих — прирост от прошлого события; a, b, g — rotationRate
+   * alpha, beta, gamma, °/с (до 0,01). Кольцо — то же, что у непрерывной записи. */
+  var GYRO_COLS = ['t', 'oh', 'pf', 'st', 'rr'];
+  var gyro = { rows: new Array(TRACK_CAP), head: 0, size: 0, written: 0, events: [], ts0: null, lastT: null,
+               step: [], empty: 0, prev: null };
+  function eventT(e) {
+    var t = e && e.timeStamp;
+    return (typeof t === 'number' && isFinite(t) && t > 0) ? t : Date.now();
+  }
+  function gyroMotion(e, r) {
+    if (!track.open) return;
+    var t = eventT(e);
+    if (gyro.ts0 == null) gyro.ts0 = t;
+    var T = Math.round((t - gyro.ts0) * 10);
+    var head = gyro.step.length ? T - gyro.lastT : T;
+    gyro.lastT = T;
+    gyro.step.push(head + ' ' + r2(r.alpha) + ' ' + r2(r.beta) + ' ' + r2(r.gamma));
+  }
+  function gyroEvent(kind, extra) {
+    var ref = trackRef();
+    if (!ref) return;
+    var ev = { t: ref.t, n: ref.n, kind: kind };
+    if (extra) Object.keys(extra).forEach(function (k) { ev[k] = extra[k]; });
+    gyro.events.push(ev);
+    if (gyro.events.length > TRACK_EVENTS_MAX) gyro.events.shift();
+  }
+  var FEED_CODE = { relative: 1, absolute: 2, own: 3 };
+  /** Шаг раздела gyro (зовёт trackStep, когда AR открыт): строка и события по переменам getHold().own. */
+  function gyroStep(now, h) {
+    var o = h && h.own ? h.own : null, p = gyro.prev;
+    if (o) {
+      if (o.start && (!p || !p.start || p.start.seq !== o.start.seq)) {
+        gyroEvent('own-start', { seq: o.start.seq, a: r3(o.start.alpha), b: r3(o.start.beta), g: r3(o.start.gamma),
+          ts: o.start.ts != null && gyro.ts0 != null ? Math.round((o.start.ts - gyro.ts0) * 10) : null,
+          drift: r3(o.start.drift * 60) });
+      }
+      if (p && o.jumps > p.jumps && o.jump) {
+        gyroEvent('own-switch', { deg: r2(o.jump.deg), peak: o.jump.peak != null ? r1(o.jump.peak) : null,
+          limit: o.jump.limit != null ? r2(o.jump.limit) : null, lead: o.leading ? 1 : 0 });
+      }
+      if (!p || p.axes !== o.axes) {
+        var ar = o.axesResult;
+        gyroEvent('own-axes', { state: o.axes, cos: ar ? r3(ar.cos) : null, scale: ar ? r3(ar.scale) : null, n: ar ? ar.n : null });
+      }
+      if (o.lost && (!p || !p.lost || p.lost.at !== o.lost.at)) gyroEvent('own-lost', { gapMs: o.lost.gapMs });
+      if (p && o.driftLast && (!p.driftLast || o.driftN !== p.driftN || p.driftLast.e !== o.driftLast.e)) {
+        gyroEvent('own-drift', { e: r2(o.driftLast.e), dtS: r1(o.driftLast.dtS), rate: r2(o.driftLast.rate * 60),
+          used: o.driftLast.used ? 1 : 0, drift: r2(o.drift) });
+      }
+      // уход ленты без компаса (по нему — срок предупреждения) и почему свой гироскоп не идёт
+      if (p && o.relLast && (!p.relLast || o.relN !== p.relN || p.relLast.e !== o.relLast.e)) {
+        gyroEvent('rel-drift', { e: r2(o.relLast.e), dtS: r1(o.relLast.dtS), rate: r2(o.relLast.rate * 60),
+          used: o.relLast.used ? 1 : 0, drift: r2(o.relDrift) });
+      }
+      if (!p || p.why !== o.why) gyroEvent('own-why', { why: o.why });
+    }
+    gyro.prev = o;
+    var st = o ? (o.running ? 1 : 0) + (o.axes === 'ok' ? 2 : 0) + (o.axes === 'mismatch' ? 4 : 0) + (o.lost ? 8 : 0) +
+      (o.hint && o.hint.shown ? 16 : 0) + (o.sticky ? 32 : 0) : '';
+    var row = [now - track.t0, o && o.heading != null ? r2(o.heading) : '', h ? (FEED_CODE[h.feed] || 0) : '', st,
+      gyro.step.join(';')].join(',');
+    gyro.step = [];
+    if (gyro.size < TRACK_CAP) { gyro.rows[(gyro.head + gyro.size) % TRACK_CAP] = row; gyro.size++; }
+    else { gyro.rows[gyro.head] = row; gyro.head = (gyro.head + 1) % TRACK_CAP; }
+    gyro.written++;
+  }
+  /** Раздел gyro как он ляжет в файл. */
+  function gyroData() {
+    var rows = [];
+    for (var i = 0; i < gyro.size; i++) rows.push(gyro.rows[(gyro.head + i) % TRACK_CAP]);
+    return {
+      version: 1, stepMs: TRACK_STEP_MS, keepMs: TRACK_KEEP_MS, cols: GYRO_COLS,
+      about: 'строка — поля через запятую в порядке cols, рядом со строкой track с тем же t; oh — курс оси камеры своего ' +
+        'гироскопа сайта без поправки калибровки, град; pf — лента картинки: 0 нет, 1 без компаса, 2 с компасом, 3 свой ' +
+        'гироскоп; st — свой гироскоп, сумма: 1 идёт, 2 оси сошлись, 4 оси не сошлись, 8 поза потеряна, 16 подсказка ' +
+        '«точность падает», 32 ведёт с каждой калибровки; rr — события devicemotion шага через «;»: «T a b g», T — время ' +
+        'события от первого события записи в десятых долях мс (у первого события шага полное, дальше прирост), a b g — ' +
+        'rotationRate alpha beta gamma, град/с. events: own-start (a b g — поза старта, ts — время прошлого события ' +
+        'devicemotion в тех же единицах, drift — вычитаемый уход, град/мин), own-switch (deg — скачок ленты без компаса, ' +
+        'peak — наибольшая скорость перед ним, limit — порог), own-axes, own-lost, own-drift (уход своего гироскопа), ' +
+        'rel-drift (уход ленты без компаса, по нему срок предупреждения), own-why (почему свой гироскоп не идёт: ' +
+        'no-calibration, no-rotation-rate, no-relative, relative-absolute, axes, gap; пусто — идёт; axes-pending — идёт, оси ' +
+        'сверяются)',
+      written: gyro.written, dropped: gyro.written - gyro.size, events: gyro.events.slice(), rows: rows
+    };
   }
 
   /** Привязка к записи: время от её начала и число уже записанных строк (следующая строка получит этот номер). */
@@ -209,6 +308,7 @@
     if (track.size < TRACK_CAP) { track.rows[(track.head + track.size) % TRACK_CAP] = row; track.size++; }
     else { track.rows[track.head] = row; track.head = (track.head + 1) % TRACK_CAP; }
     track.written++;
+    gyroStep(now, h);               // 5-23: строка раздела gyro с тем же t
   }
 
   /** Непрерывная запись как она ляжет в файл: строки по порядку (самая старая — первая) и события. */
@@ -290,7 +390,13 @@
              guard: h.guard ? { tripped: h.guard.tripped, shown: h.guard.shown, rate: r3(h.guard.rate), source: h.guard.source,
                max: r3(h.guard.max), maxSource: h.guard.maxSource, limitDps: h.guard.limitDps,
                trip: h.guard.trip ? { rate: r3(h.guard.trip.rate), source: h.guard.trip.source, at: h.guard.trip.at } : null,
-               motion: h.guard.motion } : null };
+               motion: h.guard.motion } : null,
+             // 5-23: свой гироскоп (на коде до 5-23 его нет — null); курс — без поправки калибровки
+             own: h.own ? { axes: h.own.axes, running: h.own.running, why: h.own.why, leading: h.own.leading,
+               sticky: h.own.sticky, heading: r3(h.own.heading), jumps: h.own.jumps,
+               drift: r3(h.own.drift), driftN: h.own.driftN, relDrift: r3(h.own.relDrift), relN: h.own.relN,
+               hint: h.own.hint ? h.own.hint.shown : null, hintKind: h.own.hint ? h.own.hint.kind : null,
+               calib: c && c.own != null ? r3(c.own) : null } : null };
   }
 
   function mark(label) {
@@ -444,6 +550,12 @@
       // 5-07: поправка AR = калибровка + магнитное склонение (их сумма) — против курса той ленты, что рисует картинку
       // (после калибровки обычно лента без компаса, feed = 'relative'); прежде бралась всегда лента с компасом
       var pic = out.feed === 'relative' ? current(rel) : (out.feed === 'absolute' ? current(abs) : null);
+      // 5-23: картинку рисует свой гироскоп — его углы (getHold().own.angles)
+      if (out.feed === 'own') {
+        var oa = null;
+        try { oa = window.SatContactAr.getHold().own.angles; } catch (err) { oa = null; }
+        pic = oa ? { a: oa.alpha, b: oa.beta, g: oa.gamma } : null;
+      }
       if (pic) {
         out.arCorrection = r3(norm180(az - derive(pic.a, pic.b, pic.g).headingAxis));
         out.arCorrectionFeed = out.feed;
@@ -559,7 +671,8 @@
   }
 
   async function data() {
-    return { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state(), track: trackData() };
+    return { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state(), track: trackData(),
+             gyro: gyroData() };
   }
 
   // Сохранить файлом на самом телефоне (тестовый сайт в интернете: сервера serve.py нет)
@@ -616,6 +729,19 @@
     var h = holdInfo();
     var hm = mark('hold:' + (h && h.mode ? h.mode : '?'));
     if (hm) setTimeout(function () { hm.arAfter = holdInfo(); }, 0);
+  }, true);
+
+  // 5-23: быстрая перекалибровка (кнопка «↻ <цель>» подсказки «точность падает») — отметка 'fix:quick-<цель>' до обработки
+  // нажатия сайтом, режим и поправки после него — arAfter
+  document.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest ? e.target.closest('#arQuickRecalBtn') : null;
+    if (!t || t.disabled) return;
+    fixes++;
+    var h = null;
+    try { h = window.SatContactAr.getHold(); } catch (err) { h = null; }
+    var target = h && h.own && h.own.hint ? h.own.hint.target : null;
+    var fm = mark('fix:quick-' + (target || '?'));
+    if (fm) setTimeout(function () { fm.arAfter = holdInfo(); }, 0);
   }, true);
 
   // 5-21: нажатие «↻ Калиб.» — событие непрерывной записи (отметки не делает)
@@ -889,6 +1015,14 @@
         (gd.source === 'feed' ? ' (по лентам)' : ''));
       if (gd.tripped) lines.push('защита: сработала' + (gd.trip ? ' на ' + Math.round(gd.trip.rate) + ' °/с' : ''));
     }
+    // 5-23: свой гироскоп — оси, ведёт ли картинку, выученный уход
+    var ow = st.ar && st.ar.own;
+    if (ow) {
+      lines.push('свой гироскоп: ' + (ow.leading ? 'ведёт' : ow.running ? 'сверка' : 'нет' + (ow.why ? ' (' + ow.why + ')' : '')) +
+        ', оси ' + (ow.axes === 'ok' ? 'да' : ow.axes === 'mismatch' ? 'нет' : '…') +
+        (ow.driftN ? ', уход ' + f1(ow.drift) + ' °/мин' : '') + (ow.relN ? ', лента ' + f1(ow.relDrift) + ' °/мин' : '') +
+        (ow.jumps ? ', скачков ' + ow.jumps : ''));
+    }
     if (track.t0 != null) lines.push('запись ' + Math.round(track.size * TRACK_STEP_MS / 1000) + ' с');
     if (st.arCorrection != null) {
       lines.push('поправка AR ' + f1(st.arCorrection) + '°');
@@ -908,10 +1042,12 @@
     info: info, mark: mark, table: table, record: record, state: state, snap: snap, save: save, data: data, panel: panel,
     camera: cameraProbe, _parseJpegExif: parseJpegExif, _exifFov: exifFov,
     track: trackData,
+    gyro: gyroData,
     json: function () { return lastJson || JSON.stringify({ marks: marks, records: records }, null, 1); },
     clear: function () {
       marks.length = 0; records.length = 0;
       track.head = 0; track.size = 0; track.written = 0; track.events = []; track.t0 = track.open ? Date.now() : null;
+      gyro.head = 0; gyro.size = 0; gyro.written = 0; gyro.events = []; gyro.step = []; gyro.prev = null;
       return 'очищено';
     },
     _derive: derive

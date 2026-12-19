@@ -68,6 +68,75 @@
   // рывком: по лентам его от поворота не отличить.
   const JERK_FEED_BASE_MS = 100;
   const JERK_MOTION_FRESH_MS = 1000;    // rotationRate «есть», пока событие с числами было не раньше, чем столько назад
+  // Свой гироскоп (задача 5-23). Сайт сам складывает devicemotion.rotationRate в полную ориентацию телефона; наклон
+  // подтягивается к силе тяжести ленты без компаса, курс — только свой. Числа — по записям WebXR 19.12.2026 (разбор —
+  // tasks/5-23-work/data1.js, data2.js, выводы там же): у POCO лента без компаса на обычных поворотах 70–110 °/с скачет
+  // относительно своего гироскопа на 5–11° (на рывках — на 64–84°), у Samsung на поворотах до 150 °/с — нет; лента
+  // запаздывает против гироскопа на 0–15 мс (сверке не мешает). Свой гироскоп уходит ровно: POCO −5,5…−9,4 °/мин
+  // (смещение нуля; от отметки до 3° — около 20 с), Samsung около −0,7 °/мин. Оси rotationRate у Chrome на Android:
+  // alpha — вокруг x телефона, beta — вокруг y, gamma — вокруг z (оба телефона, масштаб 0,98–1,0); у других браузеров
+  // может быть иначе — поэтому оси сверяются с лентой на первых поворотах, не сошлось — свой гироскоп не используется.
+  const OWN_TILT_K = 1;                 // 1/с: как быстро наклон своего гироскопа идёт к силе тяжести ленты без компаса
+  const OWN_MAX_GAP_MS = 250;           // событий devicemotion не было дольше (у телефонов — до 50 мс) — поза потеряна
+  const OWN_AXES_DEG = 90;              // сверка осей: столько поворота по гироскопу в годных окнах…
+  const OWN_AXES_MIN_WIN = 12;          // … и не меньше стольких окон — и решение
+  const OWN_AXES_COS = 0.9;             // … направления поворота по ленте и по гироскопу совпадают не хуже (косинус)
+  const OWN_AXES_SCALE_MIN = 0.8;       // … и масштаб «лента / гироскоп» в этих пределах (POCO 0,89, Samsung 0,99;
+  const OWN_AXES_SCALE_MAX = 1.25;      //     радианы вместо градусов дали бы 57, нули — 0)
+  const OWN_AXES_WIN_MIN_MS = 100;      // окно сверки — поворот ленты между двумя её событиями через столько…
+  const OWN_AXES_WIN_MAX_MS = 300;      // … но не дальше
+  const OWN_AXES_RATE_MIN = 15;         // окно годится при скорости поворота по гироскопу от … °/с
+  const OWN_AXES_RATE_MAX = 150;        // … до … °/с
+  const OWN_AXES_AXIS_DEG = 15;         // по оси, вокруг которой набралось столько поворота, …
+  const OWN_AXES_AXIS_MIN = 0.5;        // … масштаб «лента / гироскоп» не меньше этого (перевёрнутый знак — минус)
+  // Выбор ленты после калибровки: по умолчанию картинку ведёт лента без компаса; если она скакнула относительно своего
+  // гироскопа на HOLD_JUMP_DEG и больше — ведёт свой гироскоп (до выхода из AR: у такого телефона лента скачет и дальше,
+  // а ровный уход у неё тот же, что у своего гироскопа — POCO). Сверка — в спокойные моменты (скорость ниже
+  // HOLD_QUIET_DPS последние HOLD_QUIET_MS). После поворота быстрее HOLD_COMPARE_MAX_DPS сам свой гироскоп может
+  // потерять градусы (Samsung: 297 °/с — 4,2°, 702 °/с — 9,4°; POCO: 472–691 °/с — 1–2°), поэтому порог там выше на
+  // HOLD_JUMP_FAST_K градуса за каждый °/с сверх (297 °/с — 9,4°, 702 °/с — 21,6°), а меньший сдвиг — опора сверки
+  // заново: кто потерял, неизвестно, о рывке говорит защита 5-21. У POCO лента на рывках ушла на 24° (275 °/с), 82°
+  // (472 °/с), 73° (691 °/с) — это порог видит. Опора идёт за разностью с постоянной времени HOLD_JUMP_TRACK_S: ровный
+  // уход одной из лент — не скачок (смещение нуля гироскопа до 0,4 °/с даёт отставание опоры 0,4 · 5 = 2°), а скачок
+  // за один поворот видит первая же спокойная сверка после него.
+  const HOLD_JUMP_DEG = 5;              // порог скачка ленты без компаса (оценка стратега; данные 19.12: скачки POCO 5–11°)
+  const HOLD_COMPARE_MAX_DPS = 150;
+  const HOLD_JUMP_FAST_K = 0.03;
+  const HOLD_QUIET_DPS = 30;
+  const HOLD_QUIET_MS = 250;
+  // Сверка идёт и в миг события гироскопа (с последними углами ленты), если лента присылала событие не раньше
+  // OWN_REL_FRESH_MS назад или телефон неподвижен (скорость ниже OWN_STILL_DPS последние OWN_STILL_MS): Chrome шлёт событие
+  // ленты, только когда угол сдвинулся на 0,1°, — у неподвижного телефона последние углы и есть нынешние.
+  const OWN_REL_FRESH_MS = 300;
+  const OWN_STILL_DPS = 2;
+  const OWN_STILL_MS = 500;
+  const HOLD_JUMP_TRACK_S = 5;
+  // Честность при любой ленте (уточнение 1 карточки): предупреждение — строка «точность падает» (или «сверьте точность»)
+  // с кнопкой быстрой перекалибровки на ту же цель — приходит, когда ожидаемая ошибка картинки дойдёт до HOLD_WARN_DEG,
+  // какая бы лента её ни вела.
+  // - Ведёт свой гироскоп: через HOLD_HINT_S после калибровки (при уходе POCO 5,5–9,4 °/мин это 1,8–3,1°; разбор: от
+  //   отметки за 15–25 с — медиана 2,7°); уход выучен — через HOLD_WARN_DEG / |остаток ухода на прошлом учении|, от
+  //   HOLD_HINT_S до HOLD_HINT_LEARNED_S (поправка ухода по прошлому промежутку оставила за 45–70 с медиану 1,0°, 13 из 15
+  //   пар до 2°; но уход POCO за минуты меняется с −5,5 до −9 °/мин, а промах прицела портит учение — прогон по записи:
+  //   при сроке 60 с были отметки с ошибкой 5–7° без предупреждения, при 40 с — нет).
+  // - Ведёт лента без компаса: её уход сайт узнаёт только по перекалибровке — до неё у POCO и Samsung он неразличим
+  //   (у POCO лента уходит так же, как свой гироскоп, −6…−9 °/мин без скачков; у Samsung — около 0,7 °/мин). Поэтому
+  //   первый раз — «Сверьте точность» через HOLD_HINT_S; дальше — по выученному уходу ленты: HOLD_WARN_DEG / |уход|,
+  //   но не раньше HOLD_HINT_S и не позже HOLD_WARN_MAX_S (уход меньше HOLD_WARN_MIN_DPM считается равным ему).
+  const HOLD_HINT_S = 20;
+  const HOLD_HINT_LEARNED_S = 40;
+  const HOLD_WARN_DEG = 2.5;
+  const HOLD_WARN_MIN_DPM = 0.5;
+  const HOLD_WARN_MAX_S = 300;
+  // Уход курса учится по двум калибровкам подряд: на сколько лента ушла от цели, делённое на время между ними. Свой
+  // гироскоп свой уход дальше вычитает (картинку он при этом не берёт — только после скачка ленты); у ленты без компаса уход
+  // только назначает срок предупреждения (среднее из последних трёх). Только если между калибровками не меньше
+  // OWN_DRIFT_MIN_S (прицел рукой ±0,5° на 20 с — ±1,5 °/мин), не больше OWN_DRIFT_MAX_S, поворотов быстрее
+  // HOLD_COMPARE_MAX_DPS не было (у ленты — и скачков) и уход не больше OWN_DRIFT_MAX_DPM (больше — прицел мимо цели).
+  const OWN_DRIFT_MIN_S = 20;
+  const OWN_DRIFT_MAX_S = 600;
+  const OWN_DRIFT_MAX_DPM = 15;
+  const OWN_DRIFT_GAIN = 0.5;           // со второго учения уход своего гироскопа поправляется на половину найденного остатка
   const ORBITS_RETRY_MS = 5000;         // как часто повторять загрузку орбит, пока их нет
   // Калибровка по ориентиру на карте. Пороги — по точности места (accuracy GPS-сервиса, метры), а не по слову «gps»:
   // ошибка азимута на ориентир ≈ atan(ошибка места / расстояние до ориентира).
@@ -92,6 +161,7 @@
   let elRecalibBtn;
   let elHoldRow, elHoldText, elHoldBtn, elHoldWarn;   // после калибровки: чем держится картинка, кнопка компаса, расхождение
   let elJerkWarn;                   // строка защиты от рывков: «после резкого поворота метки могли сбиться»
+  let elDriftRow, elDriftText, elQuickRecalBtn;   // 5-23: «точность падает» и быстрая перекалибровка на ту же цель
   let elArGpsIndicator, elArGpsCoords, elArGpsSrc, elArGpsAge, elArGpsNetBtn;
   let magnifierButtons = [];        // кнопка лупы в панели калибровки
 
@@ -119,14 +189,15 @@
   let zoomState = { supported: false, base: 1, max: 1, requested: 1, screen: 1 };
 
   /* ====== Сенсоры ====== */
-  // feed — какая лента ориентации рисует картинку: 'absolute' (с компасом), 'relative' (обычная, без компаса) или
-  // null (углов ещё нет); alpha, beta, gamma — её последние углы
+  // feed — какая лента ориентации рисует картинку: 'absolute' (с компасом), 'relative' (обычная, без компаса), 'own'
+  // (свой гироскоп, задача 5-23) или null (углов ещё нет); alpha, beta, gamma — её последние углы
   let sensorState = { alpha: 0, beta: 0, gamma: 0, feed: null, timestamp: 0 };
   let sensorReady = false;
   let sensorAccess = 'pending';     // 'pending' — ждём углов; 'denied' — браузер отказал; 'silent' — событий нет
   // Последние углы каждой ленты, какая бы из них ни рисовала картинку: { alpha, beta, gamma, absolute, t } или null —
   // событий ещё не было. Тишина ленты — не её отсутствие: Chrome шлёт событие, только когда угол сдвинулся от 0,1°.
-  let feedAngles = { absolute: null, relative: null };
+  // own — углы своего гироскопа (после «Зафиксировать»), в том же виде.
+  let feedAngles = { absolute: null, relative: null, own: null };
   // Обычная лента пришла с absolute = true: телефон не дал «игрового» датчика, и Chrome отдаёт в deviceorientation
   // ленту с компасом (5-17). Тогда удержание без компаса недоступно.
   let relativeIsCompass = false;
@@ -160,6 +231,18 @@
   let motionState = { permission: 'none', events: 0, rated: 0, at: 0 };
   // запасной путь: последние положения каждой ленты [{ t, m }] — опора не моложе JERK_FEED_BASE_MS и всё после неё
   let feedTrail = { absolute: [], relative: [] };
+
+  /* ====== Свой гироскоп (задача 5-23): третья лента 'own' ======
+     Поза R (телефон → мир, построчно, без поправки калибровки) идёт с «Зафиксировать» — старт с позы ленты без компаса
+     в этот миг — и складывается из rotationRate; её углы — feedAngles.own (как у события ленты). Сверка осей идёт с
+     входа в AR. Остальное — newOwnState(). */
+  let own = newOwnState();
+  let ownSticky = false;            // в этом входе в AR лента без компаса уже скакала: свой гироскоп ведёт с каждой калибровки
+  let lastCalibTarget = null;       // цель последней калибровки ('sun' | 'moon' | 'landmark'; null — подруливание без ориентира)
+  // предупреждение: видно ли, есть ли кнопка цели, через сколько секунд после калибровки, вид ('falling' — «точность
+  // падает», 'check' — «сверьте точность»: уход ленты ещё не известен), какая лента ведёт
+  let driftHint = { shown: false, quick: false, after: null, kind: null, feed: null };
+  let driftHintTimerId = null;      // таймер на миг, когда предупреждение станет нужным (медленный цикл — раз в секунду)
 
   /* ====== Калибровочная машина состояний ====== */
   let calibState = 'calibrating';  // 'calibrating' | 'rendering'
@@ -433,6 +516,86 @@
    */
   function cameraAxisAzimuth(m) {
     return (Math.atan2(-m[6], -m[7]) * RAD + 360) % 360;
+  }
+
+  /* ==========================================================================
+     Повороты для своего гироскопа (задача 5-23). Матрица — телефон → мир (восток, север, верх), 9 чисел построчно:
+     R = Rz(alpha)·Rx(beta)·Ry(gamma) — та же поза, что у computeOrientationMatrix, но не транспонированная.
+     ========================================================================== */
+  function poseFromAngles(alpha, beta, gamma) {
+    var a = alpha * DEG, b = beta * DEG, g = gamma * DEG;
+    var ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cg = Math.cos(g), sg = Math.sin(g);
+    return [ca * cg - sa * sb * sg, -sa * cb, ca * sg + sa * sb * cg,
+      sa * cg + ca * sb * sg, ca * cb, sa * sg - ca * sb * cg,
+      -cb * sg, sb, cb * cg];
+  }
+
+  /** Углы события ленты (alpha 0…360, beta −180…180, gamma −90…90, как у W3C) для позы R. Обратна poseFromAngles. */
+  function anglesFromPose(R) {
+    var g0 = Math.atan2(-R[6], R[8]);                  // = gamma при cos(beta) > 0, иначе gamma ± 180°
+    var flip = false;
+    if (g0 >= Math.PI / 2) { g0 -= Math.PI; flip = true; } else if (g0 < -Math.PI / 2) { g0 += Math.PI; flip = true; }
+    var cb = Math.sqrt(R[6] * R[6] + R[8] * R[8]) * (flip ? -1 : 1);
+    var b = Math.atan2(R[7], cb), a;
+    if (Math.abs(cb) > 1e-9) {
+      a = Math.atan2(-R[1] / cb, R[4] / cb);
+    } else {
+      // телефон стоит ровно вертикально (beta = ±90°): alpha и gamma поворачивают вокруг одной оси — gamma берётся как есть
+      a = R[7] > 0 ? Math.atan2(R[3], R[0]) - g0 : Math.atan2(R[3], R[0]) + g0;
+    }
+    var alpha = a * RAD;
+    alpha = ((alpha % 360) + 360) % 360;
+    var beta = b * RAD;
+    if (beta >= 180) beta -= 360;
+    return { alpha: alpha, beta: beta, gamma: g0 * RAD };
+  }
+
+  function mat3Mul(A, B) {
+    var C = new Array(9);
+    for (var i = 0; i < 3; i++) {
+      for (var j = 0; j < 3; j++) C[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j];
+    }
+    return C;
+  }
+
+  function mat3T(A) { return [A[0], A[3], A[6], A[1], A[4], A[7], A[2], A[5], A[8]]; }
+
+  /** Поворот на вектор (x, y, z), радианы (ось — направление, угол — длина). */
+  function rotationOfVector(x, y, z) {
+    var th = Math.sqrt(x * x + y * y + z * z);
+    if (th < 1e-12) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    var kx = x / th, ky = y / th, kz = z / th, s = Math.sin(th), c = 1 - Math.cos(th);
+    return [1 - c * (ky * ky + kz * kz), -s * kz + c * kx * ky, s * ky + c * kx * kz,
+      s * kz + c * kx * ky, 1 - c * (kx * kx + kz * kz), -s * kx + c * ky * kz,
+      -s * ky + c * kx * kz, s * kx + c * ky * kz, 1 - c * (kx * kx + ky * ky)];
+  }
+
+  /** Вектор поворота матрицы R, радианы. */
+  function vectorOfRotation(R) {
+    var cth = Math.max(-1, Math.min(1, (R[0] + R[4] + R[8] - 1) / 2)), th = Math.acos(cth);
+    var v = [R[7] - R[5], R[2] - R[6], R[3] - R[1]];
+    var k = th < 1e-9 ? 0.5 : th / (2 * Math.sin(th));
+    return [v[0] * k, v[1] * k, v[2] * k];
+  }
+
+  /** Снять накопленную неортогональность (строки по Граму — Шмидту). */
+  function orthonormalize(R) {
+    var a = [R[0], R[1], R[2]], b = [R[3], R[4], R[5]];
+    var la = Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    a = [a[0] / la, a[1] / la, a[2] / la];
+    var d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    b = [b[0] - d * a[0], b[1] - d * a[1], b[2] - d * a[2]];
+    var lb = Math.sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+    b = [b[0] / lb, b[1] / lb, b[2] / lb];
+    return [a[0], a[1], a[2], b[0], b[1], b[2],
+      a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  }
+
+  /** Разность курсов «поза A − поза B», градусы: поворот вокруг отвеса, ближайший к A·Bᵀ (плюс — A по часовой). */
+  function yawBetweenPoses(A, B) {
+    var m00 = A[0] * B[0] + A[1] * B[1] + A[2] * B[2], m01 = A[0] * B[3] + A[1] * B[4] + A[2] * B[5];
+    var m10 = A[3] * B[0] + A[4] * B[1] + A[5] * B[2], m11 = A[3] * B[3] + A[4] * B[4] + A[5] * B[5];
+    return Math.atan2(m01 - m10, m00 + m11) * RAD;
   }
 
   /* ==========================================================================
@@ -1268,6 +1431,7 @@
     noteFeedTurn('relative', feedAngles.relative);
     if (sensorState.feed === 'relative') applyOrientation(evt.alpha, evt.beta, evt.gamma);
     else if (sensorState.feed === null) adoptRelativeFeed();
+    if (!relativeIsCompass) ownRelative(feedAngles.relative, eventTime(evt));   // 5-23: сверка со своим гироскопом
   }
 
   /** Взять обычную ленту, если лента с компасом углов так и не дала, а обычная — дала. */
@@ -1298,6 +1462,7 @@
     motionState.rated++;
     motionState.at = Date.now();
     noteTurnRate(w, 'motion');
+    ownMotion(evt);                   // 5-23: свой гироскоп
   }
 
   /** Есть ли сейчас скорость от devicemotion: событие с числами было не раньше JERK_MOTION_FRESH_MS назад. */
@@ -1350,6 +1515,463 @@
   function resetJerk() {
     jerk = { tripped: false, rate: jerk.rate, source: jerk.source, max: null, maxSource: null, trip: null };
     showHoldWarn();
+  }
+
+  /* ==========================================================================
+     Свой гироскоп (задача 5-23): сложение rotationRate, сверка осей по ленте без компаса, скачки этой ленты
+     ========================================================================== */
+  /**
+   * Состояние своего гироскопа на вход в AR.
+   * axes — сверка осей rotationRate с лентой без компаса: 'pending' (идёт), 'ok', 'mismatch'; axesSum — её суммы,
+   * axesResult — { cos, scale, deg, n } решения. motion — были ли события devicemotion с тремя числами; lastT, lastW —
+   * время прошлого (мс, шкала события) и его скорость в осях телефона (°/с); cum, hist — интеграл скорости в осях телефона
+   * и его история за последнюю секунду (для сверки осей); relTrail — последние позы ленты без компаса для сверки осей;
+   * loudT — когда скорость была от HOLD_QUIET_DPS. R — поза (null — не идёт), angles — её углы; startedAt (Date.now),
+   * startTs (шкала события), startAngles, seq — старт с последней калибровки; corr — поправка калибровки к нему;
+   * maxW — наибольшая скорость с этого старта. ref, refT — опора сверки скачков (разность курсов «лента − свой»),
+   * peak — наибольшая скорость со сверки; lastD — последняя разность. leading — после скачка
+   * ленты картинку ведёт свой гироскоп; jump — { deg, at } последнего скачка, jumps — сколько их было; lost — { at, gapMs }
+   * — поза потеряна (не было событий), lostLed — в тот миг вёл свой гироскоп. drift — выученный уход курса, °/с
+   * (вычитается), driftN — сколько раз учился, driftLast — { e, dtS, rate } последнего учения. why — почему свой
+   * гироскоп сейчас не идёт. cal — прошлая калибровка для учения ухода ленты без компаса { at, relCorr, jumps0, maxW };
+   * relDrift, relN, relLast — её выученный уход (°/с, среднее), сколько раз, последнее учение. lastWall — Date.now()
+   * прошлого события devicemotion (потеря позы по времени).
+   */
+  function newOwnState() {
+    return { axes: 'pending', axesSum: { n: 0, deg: 0, fdeg: 0, cos: [], scale: [],
+      ax: [{ fg: 0, gg: 0, deg: 0 }, { fg: 0, gg: 0, deg: 0 }, { fg: 0, gg: 0, deg: 0 }] }, axesResult: null,
+      motion: false, lastT: null, lastW: null, cum: [0, 0, 0], hist: [], relTrail: [], loudT: -Infinity,
+      moveT: -Infinity, relT: null,
+      R: null, angles: null, startedAt: 0, startTs: null, startAngles: null, seq: 0, corr: null, maxW: 0,
+      ref: null, refT: 0, peak: 0, lastD: null,
+      leading: false, jump: null, jumps: 0, lost: null, lostLed: false,
+      drift: 0, driftN: 0, driftLast: null, why: 'no-calibration',
+      cal: null, relDrift: 0, relN: 0, relLast: null, lastWall: 0 };
+  }
+
+  /** Время события, мс: event.timeStamp (шкала performance.now), а без него — Date.now(). Одна шкала на все ленты. */
+  function eventTime(evt) {
+    var t = evt && evt.timeStamp;
+    return (typeof t === 'number' && isFinite(t) && t > 0) ? t : Date.now();
+  }
+
+  /**
+   * Событие devicemotion с числами: скорость в осях телефона (Chrome на Android: alpha — вокруг x, beta — вокруг y,
+   * gamma — вокруг z), спокойствие для сверки скачков, интеграл для сверки осей; после калибровки — шаг позы.
+   */
+  function ownMotion(evt) {
+    var r = evt.rotationRate;
+    var x = r.alpha, y = r.beta, z = r.gamma;
+    if (!(typeof x === 'number' && isFinite(x) && typeof y === 'number' && isFinite(y) &&
+          typeof z === 'number' && isFinite(z))) return;
+    var t = eventTime(evt), w = [x, y, z];
+    var mag = Math.sqrt(x * x + y * y + z * z);
+    own.motion = true;
+    if (mag >= HOLD_QUIET_DPS) own.loudT = t;
+    if (mag >= OWN_STILL_DPS) own.moveT = t;
+    if (mag > own.peak) own.peak = mag;
+    if (own.R && mag > own.maxW) own.maxW = mag;
+    if (own.cal && mag > own.cal.maxW) own.cal.maxW = mag;
+    own.lastWall = Date.now();
+    var prevT = own.lastT, prevW = own.lastW;
+    own.lastT = t;
+    own.lastW = w;
+    if (prevT == null) return;
+    var dt = t - prevT;
+    if (!(dt > 0)) return;
+    if (dt > OWN_MAX_GAP_MS) { ownGap(dt); return; }
+    var s = dt / 1000;
+    var wm = [(w[0] + prevW[0]) / 2, (w[1] + prevW[1]) / 2, (w[2] + prevW[2]) / 2];   // средняя за шаг
+    own.cum = [own.cum[0] + wm[0] * s, own.cum[1] + wm[1] * s, own.cum[2] + wm[2] * s];
+    own.hist.push({ t: t, v: own.cum });
+    while (own.hist.length > 2 && t - own.hist[1].t > 1000) own.hist.shift();
+    if (!own.R) return;
+    ownStep(wm, s);
+    // сверка скачков и в миг события гироскопа — с последними углами ленты: у неподвижного телефона Chrome событий ленты
+    // не шлёт (угол не сдвинулся на 0,1°), её последние углы и есть нынешние; у движущегося — только если они свежие
+    var rel = feedAngles.relative;
+    if (rel && !relativeIsCompass && own.relT != null && (t - own.relT < OWN_REL_FRESH_MS || t - own.moveT > OWN_STILL_MS)) {
+      ownCompare(null, rel, t);
+    }
+  }
+
+  /** Шаг позы своего гироскопа: поворот за шаг в осях телефона, выученный уход курса, наклон — к силе тяжести ленты. */
+  function ownStep(wm, s) {
+    var R = mat3Mul(own.R, rotationOfVector(wm[0] * s * DEG, wm[1] * s * DEG, wm[2] * s * DEG));
+    // курс растёт по часовой; поворот мира вокруг верха на +d (против часовой) уменьшает курс на d
+    if (own.drift) R = mat3Mul(rotationOfVector(0, 0, own.drift * s * DEG), R);
+    var rel = feedAngles.relative;
+    if (rel && OWN_TILT_K > 0) {
+      var F = poseFromAngles(rel.alpha, rel.beta, rel.gamma);
+      // верх мира в осях телефона — третья строка позы; поворот вокруг их произведения курс не трогает
+      var um = [F[6], F[7], F[8]], ub = [R[6], R[7], R[8]], k = OWN_TILT_K * s;
+      R = mat3Mul(R, rotationOfVector((um[1] * ub[2] - um[2] * ub[1]) * k, (um[2] * ub[0] - um[0] * ub[2]) * k,
+        (um[0] * ub[1] - um[1] * ub[0]) * k));
+    }
+    own.R = orthonormalize(R);
+    ownPublish();
+  }
+
+  /** Углы своего гироскопа — в feedAngles.own; если он рисует картинку — в картинку. */
+  function ownPublish() {
+    var a = anglesFromPose(own.R);
+    own.angles = a;
+    feedAngles.own = { alpha: a.alpha, beta: a.beta, gamma: a.gamma, absolute: false, t: Date.now() };
+    if (sensorState.feed === 'own') applyOrientation(a.alpha, a.beta, a.gamma);
+  }
+
+  /** Событий devicemotion не было дольше OWN_MAX_GAP_MS: поворот за это время неизвестен — поза своего гироскопа потеряна. */
+  function ownGap(dt) {
+    own.hist = [];
+    own.relTrail = [];
+    if (!own.R) return;
+    own.lastT = null;                // следующее событие — снова первое: шаг через паузу не складывается
+    var led = sensorState.feed === 'own';
+    own.R = null;
+    own.why = 'gap';
+    own.lost = { at: Date.now(), gapMs: Math.round(dt) };
+    own.lostLed = led;
+    feedAngles.own = null;
+    if (led && calibState === 'rendering' && holdMode === 'gyro' && holdCalib && holdCalib.relative != null) {
+      // картинку — ленте без компаса (у неё поза есть); честно сказать — сразу (updateDriftHint)
+      calibrationDelta = holdCalib.relative;
+      setPictureFeed('relative');
+    }
+    updateHoldUi();
+  }
+
+  /** Интеграл скорости (осей телефона) на миг t по истории; null — истории на этот миг нет. */
+  function ownCumAt(t) {
+    var h = own.hist;
+    if (!h.length || t < h[0].t) return null;
+    var last = h[h.length - 1];
+    if (t >= last.t) return t - last.t <= 50 ? last.v : null;
+    for (var i = h.length - 1; i > 0; i--) {
+      if (h[i - 1].t <= t) {
+        var f = (t - h[i - 1].t) / (h[i].t - h[i - 1].t), a = h[i - 1].v, b = h[i].v;
+        return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+      }
+    }
+    return null;
+  }
+
+  /** Середина ряда чисел (медиана). */
+  function medianOf(a) {
+    var s = a.slice().sort(function (x, y) { return x - y; }), n = s.length;
+    return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : null;
+  }
+
+  /**
+   * Сверка осей: поворот ленты без компаса между её событиями через OWN_AXES_WIN_MIN_MS…OWN_AXES_WIN_MAX_MS (в осях
+   * телефона, °/с) против интеграла rotationRate за то же время. Окна — по скорости гироскопа OWN_AXES_RATE_MIN…MAX
+   * (выбор по ленте завысил бы масштаб «лента / гироскоп»). Набралось OWN_AXES_DEG поворота и не меньше OWN_AXES_MIN_WIN
+   * окон — решение по середине (медиане) окон: совпадение направлений (косинус) и масштаб; медиана, а не сумма, — чтобы
+   * скачок самой ленты в одном-двух окнах (POCO) не решал за всё. Поворот ленты в её годных окнах копится отдельно:
+   * лента повернулась на 2·OWN_AXES_DEG, а гироскоп молчит (нули, радианы) — оси «не сошлись».
+   */
+  function ownAxesStep(F, t) {
+    var tr = own.relTrail;
+    tr.push({ t: t, m: F });
+    while (tr.length > 1 && t - tr[0].t > OWN_AXES_WIN_MAX_MS) tr.shift();
+    var ref = null;
+    for (var i = tr.length - 2; i >= 0; i--) {
+      if (t - tr[i].t >= OWN_AXES_WIN_MIN_MS) { ref = tr[i]; break; }
+    }
+    if (!ref) return;
+    var dtS = (t - ref.t) / 1000;
+    var c0 = ownCumAt(ref.t), c1 = ownCumAt(t);
+    if (!c0 || !c1) return;
+    var vg = [(c1[0] - c0[0]) / dtS, (c1[1] - c0[1]) / dtS, (c1[2] - c0[2]) / dtS];
+    var wg = Math.sqrt(vg[0] * vg[0] + vg[1] * vg[1] + vg[2] * vg[2]);
+    var v = vectorOfRotation(mat3Mul(mat3T(ref.m), F));
+    var vf = [v[0] * RAD / dtS, v[1] * RAD / dtS, v[2] * RAD / dtS];
+    var wf = Math.sqrt(vf[0] * vf[0] + vf[1] * vf[1] + vf[2] * vf[2]);
+    var gOk = wg >= OWN_AXES_RATE_MIN && wg <= OWN_AXES_RATE_MAX, fOk = wf >= OWN_AXES_RATE_MIN && wf <= OWN_AXES_RATE_MAX;
+    if (!gOk && !fOk) return;
+    var S = own.axesSum;
+    if (fOk) S.fdeg += wf * dtS;
+    if (gOk) {
+      var dot = vf[0] * vg[0] + vf[1] * vg[1] + vf[2] * vg[2];
+      S.cos.push(wf > 0 ? dot / (wf * wg) : 0);
+      S.scale.push(dot / (wg * wg));
+      S.n++;
+      S.deg += wg * dtS;
+      for (var k = 0; k < 3; k++) {          // по каждой оси: знак и порядок величины
+        S.ax[k].fg += vf[k] * vg[k];
+        S.ax[k].gg += vg[k] * vg[k];
+        S.ax[k].deg += Math.abs(vg[k]) * dtS;
+      }
+    }
+    own.relTrail = [tr[tr.length - 1]];         // окна не перекрываются
+    var enough = S.deg >= OWN_AXES_DEG && S.n >= OWN_AXES_MIN_WIN;
+    if (!enough && !(S.fdeg >= 2 * OWN_AXES_DEG)) return;
+    var cos = S.n ? medianOf(S.cos) : 0;
+    var scale = S.n ? medianOf(S.scale) : 0;
+    // ось, вокруг которой набралось от OWN_AXES_AXIS_DEG поворота, должна сходиться с лентой хотя бы наполовину по знаку
+    // и величине (перевёрнутый знак одной оси на общем косинусе почти не виден, если вокруг неё поворачивали мало)
+    var axisScale = S.ax.map(function (a) { return a.deg >= OWN_AXES_AXIS_DEG && a.gg > 0 ? a.fg / a.gg : null; });
+    var axesAgree = axisScale.every(function (k) { return k == null || k >= OWN_AXES_AXIS_MIN; });
+    own.axesResult = { cos: cos, scale: scale, deg: S.deg, feedDeg: S.fdeg, n: S.n, axisScale: axisScale };
+    if (enough && axesAgree && cos >= OWN_AXES_COS && scale >= OWN_AXES_SCALE_MIN && scale <= OWN_AXES_SCALE_MAX) {
+      own.axes = 'ok';
+      if (own.R) own.why = '';
+    } else {
+      own.axes = 'mismatch';
+      ownStop('axes');
+    }
+    updateHoldUi();
+  }
+
+  /** Свой гироскоп больше не идёт (оси не сошлись и т. п.): картинка — на ленту без компаса, если вёл он. */
+  function ownStop(why) {
+    var led = sensorState.feed === 'own';
+    own.R = null;
+    own.angles = null;
+    own.leading = false;
+    own.why = why;
+    feedAngles.own = null;
+    if (led && holdCalib && holdCalib.relative != null) {
+      calibrationDelta = holdCalib.relative;
+      setPictureFeed('relative');
+    }
+  }
+
+  /**
+   * Новое событие ленты без компаса (углы a, время t на шкале события): сверка осей; после калибровки, в спокойный миг —
+   * разность курсов «лента − свой гироскоп» против опоры. Скачок от HOLD_JUMP_DEG — картинку ведёт свой гироскоп.
+   */
+  function ownRelative(a, t) {
+    var F = null;
+    own.relT = t;
+    // devicemotion замолчал, а лента идёт: поза своего гироскопа потеряна — не ждать следующего события гироскопа
+    if (own.R && own.lastT != null && t - own.lastT > OWN_MAX_GAP_MS) ownGap(t - own.lastT);
+    if (own.axes === 'pending') { F = poseFromAngles(a.alpha, a.beta, a.gamma); ownAxesStep(F, t); }
+    ownCompare(F, a, t);
+  }
+
+  /** Сверка скачков: в спокойный миг t разность курсов «лента без компаса (углы a, поза F) − свой гироскоп» против опоры. */
+  function ownCompare(F, a, t) {
+    if (own.axes !== 'ok' || !own.R || calibState !== 'rendering' || !holdCalib) return;
+    if (t - own.loudT < HOLD_QUIET_MS) return;
+    if (!F) F = poseFromAngles(a.alpha, a.beta, a.gamma);
+    var D = yawBetweenPoses(F, own.R);
+    own.lastD = D;
+    var peak = own.peak;
+    own.peak = 0;
+    if (own.ref == null) {
+      own.ref = D; own.refT = t;
+      return;
+    }
+    var d = wrap180(D - own.ref);
+    // после поворота быстрее HOLD_COMPARE_MAX_DPS свой гироскоп мог потерять сам — порог выше на HOLD_JUMP_FAST_K
+    // градуса за каждый °/с сверх; меньший сдвиг после рывка — опора заново (кто потерял, неизвестно; о рывке — 5-21)
+    var limit = HOLD_JUMP_DEG + Math.max(0, peak - HOLD_COMPARE_MAX_DPS) * HOLD_JUMP_FAST_K;
+    if (Math.abs(d) >= limit) {
+      own.jump = { deg: d, at: Date.now(), peak: peak, limit: limit };
+      own.jumps++;
+      own.ref = D; own.refT = t;
+      if (!own.leading) ownLead();
+      return;
+    }
+    if (peak > HOLD_COMPARE_MAX_DPS) {
+      own.ref = D; own.refT = t;
+      return;
+    }
+    var k = Math.min(1, (t - own.refT) / 1000 / HOLD_JUMP_TRACK_S);
+    own.ref = wrap180(own.ref + d * k);
+    own.refT = t;
+  }
+
+  /** Лента без компаса скакнула: картинку (в режиме «гироскоп») дальше ведёт свой гироскоп — до выхода из AR. */
+  function ownLead() {
+    own.leading = true;
+    ownSticky = true;
+    if (calibState === 'rendering' && holdMode === 'gyro' && holdCalib && holdCalib.own != null) {
+      calibrationDelta = holdCalib.own;
+      setPictureFeed('own');
+    }
+    updateHoldUi();
+  }
+
+  /** Ведёт ли картинку в режиме «гироскоп» свой гироскоп (иначе — лента без компаса). */
+  function ownLeads() {
+    return own.leading && !!own.R && !!holdCalib && holdCalib.own != null;
+  }
+
+  /**
+   * Калибровка (trueAzimuth — куда смотрит ось камеры): сначала — на сколько ушёл свой гироскоп с прошлой калибровки
+   * (учение ухода), потом старт с позы ленты без компаса в этот миг. Поправку к нему считает applyCalibration той же
+   * функцией курса, что у других лент.
+   */
+  function ownLearn(trueAzimuth) {
+    if (!own.R || own.axes !== 'ok' || own.corr == null || !feedAngles.own) return;
+    var dtS = (Date.now() - own.startedAt) / 1000;
+    if (dtS < OWN_DRIFT_MIN_S || dtS > OWN_DRIFT_MAX_S || own.maxW > HOLD_COMPARE_MAX_DPS) return;
+    var e = wrap180(sensorHeading('own') + own.corr - trueAzimuth);    // плюс — свой гироскоп показал курс больше
+    var rate = e / dtS;
+    own.driftLast = { e: e, dtS: dtS, rate: rate, used: Math.abs(rate) * 60 <= OWN_DRIFT_MAX_DPM };
+    if (!own.driftLast.used) return;
+    var lim = OWN_DRIFT_MAX_DPM / 60;
+    // первое учение — целиком (смещение нуля у POCO большое), дальше — наполовину: промах прицела на одной из двух
+    // калибровок (±1,5° за 20 с — ±4,5 °/мин) не перекидывает уход целиком
+    own.drift = Math.max(-lim, Math.min(lim, own.drift + rate * (own.driftN ? OWN_DRIFT_GAIN : 1)));
+    own.driftN++;
+  }
+
+  /**
+   * Уход ленты без компаса с прошлой калибровки (own.cal): на сколько её курс с прошлой поправкой разошёлся с целью, делённое
+   * на время. Только для срока предупреждения: картинку по ленте он не правит. Среднее из этого и двух прошлых.
+   */
+  function relLearn(trueAzimuth) {
+    var c = own.cal;
+    if (!c || c.relCorr == null || !feedAngles.relative || relativeIsCompass) return;
+    var dtS = (Date.now() - c.at) / 1000;
+    if (dtS < OWN_DRIFT_MIN_S || dtS > OWN_DRIFT_MAX_S || c.maxW > HOLD_COMPARE_MAX_DPS || own.jumps !== c.jumps0) return;
+    var e = wrap180(sensorHeading('relative') + c.relCorr - trueAzimuth);
+    var rate = e / dtS;
+    own.relLast = { e: e, dtS: dtS, rate: rate, used: Math.abs(rate) * 60 <= OWN_DRIFT_MAX_DPM };
+    if (!own.relLast.used) return;
+    var w = Math.min(own.relN, 2);
+    own.relDrift = (own.relDrift * w + rate) / (w + 1);
+    own.relN++;
+  }
+
+  /** Через сколько секунд после калибровки предупреждать, если картинку ведёт лента feed ('own' | 'relative'). */
+  function warnAfterS(feed) {
+    if (feed === 'own') {
+      if (!own.driftN) return HOLD_HINT_S;
+      if (own.driftN === 1) return HOLD_HINT_LEARNED_S;
+      // уход выучен не раз: срок — по тому, сколько ухода ещё оставалось на прошлом учении (большой остаток — учение
+      // ненадёжно: промах прицела, уход меняется), но не дольше HOLD_HINT_LEARNED_S
+      var res = Math.max(Math.abs(own.driftLast ? own.driftLast.rate : 0) * 60, HOLD_WARN_MIN_DPM);
+      return Math.max(HOLD_HINT_S, Math.min(HOLD_HINT_LEARNED_S, HOLD_WARN_DEG / res * 60));
+    }
+    if (!own.relN) return HOLD_HINT_S;
+    var r = Math.max(Math.abs(own.relDrift) * 60, HOLD_WARN_MIN_DPM);
+    return Math.max(HOLD_HINT_S, Math.min(HOLD_WARN_MAX_S, HOLD_WARN_DEG / r * 60));
+  }
+
+  function ownStart() {
+    own.ref = null;
+    own.peak = 0;
+    own.lost = null;
+    own.lostLed = false;
+    own.maxW = 0;
+    own.corr = null;
+    var rel = feedAngles.relative;
+    var why = !own.motion ? 'no-rotation-rate' : relativeIsCompass ? 'relative-absolute' : !rel ? 'no-relative' :
+      own.axes === 'mismatch' ? 'axes' : '';
+    if (why) {
+      own.R = null; own.angles = null; own.leading = false; own.why = why; feedAngles.own = null;
+      return;
+    }
+    own.R = poseFromAngles(rel.alpha, rel.beta, rel.gamma);
+    own.startedAt = Date.now();
+    own.startTs = own.lastT;
+    own.seq++;
+    own.why = own.axes === 'ok' ? '' : 'axes-pending';
+    own.leading = ownSticky && own.axes === 'ok';
+    ownPublish();
+    own.startAngles = { alpha: own.angles.alpha, beta: own.angles.beta, gamma: own.angles.gamma };
+  }
+
+  /** Имя цели: на кнопке — «Солнце», «Луна», «Ориентир»; в подсказке «наведите центр на …» — «Солнце», «Луну», «ориентир». */
+  var TARGET_WORDS = { sun: 'Солнце', moon: 'Луна', landmark: 'Ориентир' };
+  var TARGET_WORDS_ON = { sun: 'Солнце', moon: 'Луну', landmark: 'ориентир' };
+
+  /** Где цель последней калибровки сейчас (быстрая перекалибровка): { azimuth, elevation } или null — нельзя. */
+  function quickRecalTarget() {
+    var id = lastCalibTarget;
+    if (!id || !CALIB_TARGETS[id] || !sensorReady) return null;
+    var coords = getGpsCoords();
+    if (CALIB_TARGETS[id].sky && !coords) return null;
+    var pos = targetPosition(id, coords, new Date());
+    if (!pos) return null;
+    if (CALIB_TARGETS[id].sky && !(pos.elevation > CELESTIAL_ELEVATION_THRESHOLD)) return null;
+    return pos;
+  }
+
+  /** Кнопка «↻ <цель>»: прицел на цели последней калибровки — калибровка по ней одним нажатием, без панели. */
+  function onQuickRecalClick() {
+    if (calibState !== 'rendering' || !holdCalib) return;
+    var pos = quickRecalTarget();
+    if (!pos) { updateDriftHint(); return; }
+    if (navigator.vibrate) navigator.vibrate(50);
+    applyCalibration(pos.azimuth, lastCalibTarget);
+  }
+
+  /**
+   * Предупреждение (#arDriftRow) в режиме «гироскоп», какая бы лента ни вела картинку (свой гироскоп или лента без компаса):
+   * с калибровки прошло warnAfterS(лента) — «Точность падает — наведите центр на <цель> и нажмите» («Сверьте точность…»,
+   * пока уход ленты без компаса не известен); свой гироскоп вёл и потерял позу — сразу. Кнопка — быстрая перекалибровка на
+   * цель последней калибровки, если цель сейчас доступна; иначе совет «↻ Калиб.». В режиме «компас» предупреждения нет.
+   */
+  function updateDriftHint() {
+    var st = { shown: false, quick: false, after: null, kind: null, feed: null };
+    var feed = sensorState.feed;
+    if (calibState === 'rendering' && holdMode === 'gyro' && holdCalib && (feed === 'own' || feed === 'relative')) {
+      var lostLead = !!own.lost && own.lostLed;
+      st.feed = feed;
+      st.after = warnAfterS(feed);
+      // «сверьте точность» — ведёт лента без компаса, а её уход ещё не известен; иначе — «точность падает»
+      st.kind = feed === 'relative' && !own.relN && !lostLead ? 'check' : 'falling';
+      var elapsed = (Date.now() - holdCalib.at) / 1000;
+      st.shown = lostLead || elapsed >= st.after;
+      st.quick = st.shown && !!quickRecalTarget();
+    }
+    driftHint = st;
+    // следующий срок — таймером, а не ближайшим тактом медленного цикла (до 1 с позже)
+    if (driftHintTimerId) { clearTimeout(driftHintTimerId); driftHintTimerId = null; }
+    if (st.after != null && !st.shown && active) {
+      var leftMs = holdCalib.at + st.after * 1000 - Date.now();
+      driftHintTimerId = setTimeout(function () { driftHintTimerId = null; if (active) { updateDriftHint(); showHoldWarn(); } },
+        Math.max(0, leftMs) + 5);
+    }
+    if (elDriftRow) {
+      elDriftRow.hidden = !st.shown;
+      if (st.shown && elDriftText) {
+        var word = TARGET_WORDS_ON[lastCalibTarget] || '';
+        var head = st.kind === 'check' ? 'Сверьте точность' : 'Точность падает';
+        elDriftText.textContent = st.quick
+          ? head + ' — наведите центр на ' + word + ' и нажмите'
+          : head + ' — нажмите ↻ Калиб.';
+      }
+      if (elQuickRecalBtn) {
+        elQuickRecalBtn.hidden = !st.quick;
+        if (st.quick) elQuickRecalBtn.textContent = '↻ ' + TARGET_WORDS[lastCalibTarget];
+      }
+    }
+    updateCalibCrosshair();
+  }
+
+  /** Состояние своего гироскопа для getHold().own (копия, только чтение). */
+  function ownSnapshot() {
+    var o = own, a = o.angles, view = null;
+    if (a) {
+      var m = new Float64Array(9);
+      computeOrientationMatrix(a.alpha, a.beta, a.gamma, m);
+      view = { heading: cameraAxisAzimuth(m), elevation: cameraAxisElevation(m) };
+    }
+    return {
+      axes: o.axes, axesResult: o.axesResult ? Object.assign({}, o.axesResult) : null,
+      running: !!o.R, why: o.why, leading: ownLeads(), sticky: ownSticky,
+      angles: a ? { alpha: a.alpha, beta: a.beta, gamma: a.gamma } : null,
+      heading: view ? view.heading : null, elevation: view ? view.elevation : null,
+      start: o.startAngles ? { seq: o.seq, at: o.startedAt, ts: o.startTs, alpha: o.startAngles.alpha,
+        beta: o.startAngles.beta, gamma: o.startAngles.gamma, drift: o.drift } : null,
+      diff: o.lastD, ref: o.ref, jump: o.jump ? Object.assign({}, o.jump) : null, jumps: o.jumps,
+      lost: o.lost ? Object.assign({}, o.lost) : null,
+      drift: o.drift * 60, driftN: o.driftN, driftLast: o.driftLast ? Object.assign({}, o.driftLast) : null,
+      relDrift: o.relDrift * 60, relN: o.relN, relLast: o.relLast ? Object.assign({}, o.relLast) : null,
+      hint: { shown: driftHint.shown, quick: driftHint.quick, after: driftHint.after, kind: driftHint.kind,
+        feed: driftHint.feed, target: lastCalibTarget },
+      limits: { jumpDeg: HOLD_JUMP_DEG, compareMaxDps: HOLD_COMPARE_MAX_DPS, quietDps: HOLD_QUIET_DPS,
+        quietMs: HOLD_QUIET_MS, hintS: HOLD_HINT_S, hintLearnedS: HOLD_HINT_LEARNED_S, tiltK: OWN_TILT_K,
+        maxGapMs: OWN_MAX_GAP_MS, axesDeg: OWN_AXES_DEG, axesCos: OWN_AXES_COS,
+        axesScale: [OWN_AXES_SCALE_MIN, OWN_AXES_SCALE_MAX], axesMinWin: OWN_AXES_MIN_WIN, jumpFastK: HOLD_JUMP_FAST_K,
+        driftMinS: OWN_DRIFT_MIN_S, driftMaxDpm: OWN_DRIFT_MAX_DPM, warnDeg: HOLD_WARN_DEG, warnMinDpm: HOLD_WARN_MIN_DPM,
+        warnMaxS: HOLD_WARN_MAX_S }
+    };
   }
 
   /** Ответ браузера о доступе к devicemotion: 'granted', 'denied', 'prompt' или 'error' (сам вызов не удался). */
@@ -1447,7 +2069,7 @@
     window.removeEventListener('devicemotion', onDeviceMotion);
     if (feedTimerId) { clearTimeout(feedTimerId); feedTimerId = null; }
     if (silenceTimerId) { clearTimeout(silenceTimerId); silenceTimerId = null; }
-    feedAngles = { absolute: null, relative: null };
+    feedAngles = { absolute: null, relative: null, own: null };
     relativeIsCompass = false;
     motionState = { permission: 'none', events: 0, rated: 0, at: 0 };
     feedTrail = { absolute: [], relative: [] };
@@ -1732,12 +2354,15 @@
 
   function updateCalibCrosshair() {
     if (!elCalibCrosshair) return;
-    if (calibState !== 'calibrating' || !selectedCalibTarget) {
+    // 5-23: после калибровки прицел цели виден, пока видна кнопка быстрой перекалибровки — навести центр на цель
+    var id = calibState === 'calibrating' ? selectedCalibTarget
+      : (calibState === 'rendering' && driftHint.quick ? lastCalibTarget : null);
+    if (!id) {
       elCalibCrosshair.classList.remove('visible');
       return;
     }
     elCalibCrosshair.className =
-      'ar-view__calib-crosshair visible ar-view__calib-crosshair--' + selectedCalibTarget;
+      'ar-view__calib-crosshair visible ar-view__calib-crosshair--' + id;
   }
 
   /**
@@ -1777,15 +2402,25 @@
    * Калибровка: ось камеры сейчас смотрит на азимут trueAzimuth. Поправка курса каждой ленты = trueAzimuth − курс оси
    * камеры по этой ленте (sensorHeading) в этот же миг, к ±180° (holdCalib). Дальше картинку ведёт лента режима
    * удержания (chooseHold) со своей поправкой. targetId — цель; у ориентира запоминается, где рисовать его метку.
+   * Свой гироскоп (5-23): сначала учит уход с прошлой калибровки, потом стартует с позы ленты без компаса — его поправка
+   * той же функцией курса (sensorHeading). Быструю перекалибровку (кнопка «↻ <цель>») зовут, когда AR уже рисует.
    */
   function applyCalibration(trueAzimuth, targetId) {
     var pre = sensorState.feed || 'absolute';        // лента, по которой калибровали (до калибровки)
+    if (pre === 'own') pre = 'relative';             // быстрая перекалибровка при своём гироскопе: его лента — без компаса
     var other = pre === 'absolute' ? 'relative' : 'absolute';
-    var calib = { absolute: null, relative: null, trueAzimuth: trueAzimuth, declination: magneticDeclination,
+    var calib = { absolute: null, relative: null, own: null, trueAzimuth: trueAzimuth, declination: magneticDeclination,
       at: Date.now() };
     calib[pre] = calibDelta(trueAzimuth, sensorHeading(pre));
     if (feedAngles[other]) calib[other] = calibDelta(trueAzimuth, sensorHeading(other));
+    ownLearn(trueAzimuth);
+    relLearn(trueAzimuth);
+    ownStart();
+    if (own.R) calib.own = calibDelta(trueAzimuth, sensorHeading('own'));
+    own.corr = calib.own;
+    own.cal = { at: calib.at, relCorr: calib.relative, jumps0: own.jumps, maxW: 0 };
     holdCalib = calib;
+    lastCalibTarget = CALIB_TARGETS[targetId] ? targetId : null;
     var feed = chooseHold(pre);
     calibrationDelta = calib[feed];
     setPictureFeed(feed);
@@ -1805,7 +2440,8 @@
     resetJerk();                    // новая калибровка снимает защиту от рывков
     clearCelestialAvailTimer();
     setMagnifier(1);                // после «Зафиксировать» вид обычный
-    enterRendering();
+    if (calibState === 'rendering') updateHoldUi();   // быстрая перекалибровка: AR уже рисует, циклы уже идут
+    else enterRendering();
   }
 
   /* ==========================================================================
@@ -1826,7 +2462,7 @@
     else holdReason = compassOk ? '' : 'no-compass';
     if (gyroOk && (holdPref === 'gyro' || !compassOk)) {
       holdMode = 'gyro';
-      return 'relative';
+      return ownLeads() ? 'own' : 'relative';      // 5-23: у телефона, где лента без компаса скакала, — свой гироскоп
     }
     holdMode = 'compass';
     return compassOk ? 'absolute' : pre;
@@ -1834,7 +2470,7 @@
 
   /** Перевести картинку на ленту режима mode с её поправкой с того же нажатия «Зафиксировать». */
   function applyHoldMode(mode) {
-    var feed = mode === 'gyro' ? 'relative' : 'absolute';
+    var feed = mode === 'gyro' ? (ownLeads() ? 'own' : 'relative') : 'absolute';
     holdMode = mode;
     calibrationDelta = holdCalib[feed];
     setPictureFeed(feed);
@@ -1859,19 +2495,21 @@
    * Строка расхождения лент (Р2.7): курс оси камеры по ленте с компасом и по ленте без компаса, каждый со своей
    * поправкой с нажатия, — на сколько прыгнула бы картинка при переходе на другую ленту. Сверяется раз в такт (1 с) и
    * только если ось камеры (по ленте без компаса) за такт сдвинулась меньше HOLD_STILL_DEG. Показать — от
-   * HOLD_WARN_ON_DEG, снять — ниже HOLD_WARN_OFF_DEG.
+   * HOLD_WARN_ON_DEG, снять — ниже HOLD_WARN_OFF_DEG. «Гироскоп» здесь (5-23) — лента, что ведёт картинку в режиме
+   * «гироскоп»: свой гироскоп, если ведёт он, иначе лента без компаса.
    */
   function updateHoldWarn() {
     var w = holdWarn;
+    var gf = ownLeads() ? 'own' : 'relative';
     if (calibState !== 'rendering' || !holdAvailable('gyro') || !holdAvailable('compass') ||
-        !feedNow('absolute') || !feedNow('relative')) {
+        !feedNow('absolute') || !feedNow(gf)) {
       if (w.shown || w.sample) resetHoldWarn();
       return;
     }
     var now = Date.now();
     if (w.sample && now - w.sample.t < HOLD_SAMPLE_MS) return;
     var hA = sensorHeading('absolute') + holdCalib.absolute;
-    var hR = sensorHeading('relative') + holdCalib.relative;
+    var hR = sensorHeading(gf) + holdCalib[gf];
     var eR = cameraAxisElevation(headingMatrix);
     var prev = w.sample;
     w.sample = { t: now, az: hR, el: eR };
@@ -1896,6 +2534,8 @@
    * Режим «компас» — строки о рывке нет: картинку ведёт лента с компасом, её рывок надолго не сбивает; но защита
    * остаётся сработавшей, и строка появится, как только человек вернёт «Без компаса». Строка расхождения в режиме
    * «компас» после рывка не советует «Без компаса»: лента без компаса и есть подозреваемая.
+   * 5-23: предупреждение «точность падает» / «сверьте точность» (#arDriftRow) — своя строка; строку расхождения оно не
+   * прячет (доработка 1: предупреждение теперь бывает и при ленте без компаса — прятать значило бы менять 5-07).
    */
   function showHoldWarn() {
     var w = holdWarn;
@@ -1922,15 +2562,17 @@
     }
   }
 
-  /** Строка режима и кнопка компаса: видны только после калибровки. */
+  /** Строка режима и кнопка компаса: видны только после калибровки. 5-23: «свой гироскоп», если картинку ведёт он. */
   function updateHoldUi() {
+    updateDriftHint();
     if (!elHoldRow) return;
     var show = calibState === 'rendering' && !!holdMode;
     elHoldRow.hidden = !show;
     if (show) {
       var text, btn = '';
       if (holdMode === 'gyro') {
-        text = holdReason === 'no-compass' ? 'Удержание: гироскоп (компас не отвечает)' : 'Удержание: гироскоп';
+        var gyroWord = sensorState.feed === 'own' ? 'свой гироскоп' : 'гироскоп';
+        text = 'Удержание: ' + gyroWord + (holdReason === 'no-compass' ? ' (компас не отвечает)' : '');
         if (holdAvailable('compass')) btn = '🧭 К компасу';
       } else if (holdAvailable('gyro')) {
         text = 'Удержание: компас';
@@ -2229,6 +2871,9 @@
     // До калибровки — как до задачи 5-07: курс и живую разность даёт лента с компасом (если у неё были углы). Углы
     // берутся её последние; матрица кадра до нового события датчика остаётся прежней — курс калибровки собирает свою.
     var abs = feedAngles.absolute;
+    // 5-23: без компаса калибруют по ленте без компаса, как до 5-23, а не по своему гироскопу; сам свой гироскоп
+    // идёт дальше — по новой калибровке он узнает свой уход
+    if (!abs && sensorState.feed === 'own' && feedAngles.relative) setPictureFeed('relative');
     if (sensorState.feed !== 'absolute' && abs) {
       sensorState.feed = 'absolute';
       sensorState.alpha = abs.alpha;
@@ -2306,6 +2951,9 @@
       updateCalibButtons();
     } else {
       refreshLandmarkFix();
+      // 5-23: событий devicemotion нет дольше порога (и лента молчит) — поза своего гироскопа потеряна
+      if (own.R && own.lastWall && Date.now() - own.lastWall > OWN_MAX_GAP_MS) ownGap(Date.now() - own.lastWall);
+      updateDriftHint();            // 5-23: предупреждение — по времени с калибровки
       updateHoldWarn();
     }
 
@@ -2690,6 +3338,7 @@
     if (elCalibFixBtn) elCalibFixBtn.addEventListener('click', onFixCalibration);
     if (elRecalibBtn) elRecalibBtn.addEventListener('click', triggerRecalibration);
     if (elHoldBtn) elHoldBtn.addEventListener('click', onHoldBtnClick);
+    if (elQuickRecalBtn) elQuickRecalBtn.addEventListener('click', onQuickRecalClick);
     calibTargetButtons.forEach(function (btn) { btn.addEventListener('click', onSelectCalibTarget); });
     if (elCalibLandmarkEdit) elCalibLandmarkEdit.addEventListener('click', onLandmarkEditClick);
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.addEventListener('click', onLandmarkSteerClick);
@@ -2709,6 +3358,7 @@
     if (elCalibFixBtn) elCalibFixBtn.removeEventListener('click', onFixCalibration);
     if (elRecalibBtn) elRecalibBtn.removeEventListener('click', triggerRecalibration);
     if (elHoldBtn) elHoldBtn.removeEventListener('click', onHoldBtnClick);
+    if (elQuickRecalBtn) elQuickRecalBtn.removeEventListener('click', onQuickRecalClick);
     calibTargetButtons.forEach(function (btn) { btn.removeEventListener('click', onSelectCalibTarget); });
     if (elCalibLandmarkEdit) elCalibLandmarkEdit.removeEventListener('click', onLandmarkEditClick);
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.removeEventListener('click', onLandmarkSteerClick);
@@ -2757,6 +3407,9 @@
     elHoldBtn = document.getElementById('arHoldBtn');
     elHoldWarn = document.getElementById('arHoldWarn');
     elJerkWarn = document.getElementById('arJerkWarn');
+    elDriftRow = document.getElementById('arDriftRow');
+    elDriftText = document.getElementById('arDriftText');
+    elQuickRecalBtn = document.getElementById('arQuickRecalBtn');
     elArGpsIndicator = document.getElementById('arGpsIndicator');
     elArGpsCoords = document.getElementById('arGpsCoords');
     elArGpsSrc = document.getElementById('arGpsSrc');
@@ -2792,7 +3445,7 @@
     sensorState = { alpha: 0, beta: 0, gamma: 0, feed: null, timestamp: 0 };
     sensorReady = false;
     sensorAccess = 'pending';
-    feedAngles = { absolute: null, relative: null };
+    feedAngles = { absolute: null, relative: null, own: null };
     relativeIsCompass = false;
     // удержание: до калибровки режима нет; выбор кнопкой компаса от прошлого входа не остаётся
     holdCalib = null;
@@ -2804,6 +3457,11 @@
     jerk = { tripped: false, rate: null, source: null, max: null, maxSource: null, trip: null };
     motionState = { permission: 'none', events: 0, rated: 0, at: 0 };
     feedTrail = { absolute: [], relative: [] };
+    // свой гироскоп: сверка осей, скачки ленты, выученный уход и цель калибровки прошлого входа не остаются
+    own = newOwnState();
+    ownSticky = false;
+    lastCalibTarget = null;
+    driftHint = { shown: false, quick: false, after: null, kind: null, feed: null };
     updateHoldUi();
     orbitsState = 'idle';
     selectedCalibTarget = null;
@@ -2893,6 +3551,7 @@
 
   function cleanupAr() {
     active = false;
+    if (driftHintTimerId) { clearTimeout(driftHintTimerId); driftHintTimerId = null; }
     if (slowLoopId) { clearInterval(slowLoopId); slowLoopId = null; }
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
     magnifier = 1;
@@ -2928,6 +3587,9 @@
     holdMode = null;
     holdReason = '';
     holdPref = 'gyro';
+    own = newOwnState();
+    ownSticky = false;
+    lastCalibTarget = null;
     resetHoldWarn();
     resetJerk();
     updateHoldUi();
@@ -2961,7 +3623,20 @@
     // devicemotion.rotationRate, 'feed' — запасной путь по лентам, null — скорости ещё не было), max и maxSource —
     // наибольшая после «Зафиксировать» (null — до калибровки), trip — { rate, source, at } срабатывания, limitDps — порог,
     // graceMs — сколько после нажатия скорость не считается, motion — ответ на запрос разрешения devicemotion ('none' —
-    // спрашивать нечем), число его событий и событий с числами
+    // спрашивать нечем), число его событий и событий с числами;
+    // own (задача 5-23) — свой гироскоп: axes — сверка осей rotationRate с лентой без компаса ('pending' | 'ok' |
+    // 'mismatch') и её числа (медианы по окнам cos и scale, deg — набранный поворот по гироскопу, feedDeg — по ленте,
+    // n — окон); running — идёт ли (после
+    // калибровки), why — почему не идёт ('no-calibration', 'no-rotation-rate', 'no-relative', 'relative-absolute', 'axes',
+    // 'gap'; '' — идёт; 'axes-pending' — идёт, оси ещё сверяются); leading — ведёт ли картинку в режиме «гироскоп»,
+    // sticky — после скачка ленты свой гироскоп ведёт с каждой калибровки этого входа; angles — углы позы, heading и elevation — курс и высота оси
+    // камеры по ним (без поправки и склонения); start — { seq, at, ts, alpha, beta, gamma, drift } последнего старта (ts —
+    // время прошлого события devicemotion на шкале события); diff, ref — разность курсов «лента без компаса − свой» в
+    // последний спокойный миг и опора сверки; jump — { deg, at } последнего скачка, jumps — их число; lost — { at, gapMs };
+    // drift — выученный уход своего гироскопа (°/мин, вычитается), driftN, driftLast — { e, dtS, rate (°/с), used };
+    // relDrift, relN, relLast — то же у ленты без компаса (только срок предупреждения); hint — предупреждение: shown,
+    // quick (есть кнопка цели), after (через сколько секунд после калибровки), kind ('falling' — «точность падает»,
+    // 'check' — «сверьте точность»), feed (какая лента ведёт), target; limits — пороги
     getHold: function () {
       var feeds = {};
       ['absolute', 'relative'].forEach(function (f) {
@@ -2985,7 +3660,8 @@
           max: jerk.max, maxSource: jerk.maxSource, trip: jerk.trip ? Object.assign({}, jerk.trip) : null,
           limitDps: JERK_RATE_DPS, graceMs: JERK_GRACE_MS,
           motion: { permission: motionState.permission, events: motionState.events, rated: motionState.rated }
-        }
+        },
+        own: ownSnapshot()
       };
     },
     // только для чтения: цели калибровки сейчас — [{ id, sky, azimuth, elevation, available, … }]

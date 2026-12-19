@@ -1928,6 +1928,28 @@ body {
   border-radius: 6px;
 }
 
+/* Свой гироскоп ведёт картинку: «точность падает» и кнопка перекалибровки на ту же цель */
+.ar-view__drift {
+  pointer-events: auto;
+  flex-wrap: wrap;
+  justify-content: center;
+  padding: 3px 8px;
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  color: #ffd54f;
+  background: rgba(0, 0, 0, 0.5);
+  border-radius: 6px;
+}
+
+.ar-view__drift[hidden] {
+  display: none !important;
+}
+
+.ar-view__drift-text {
+  white-space: normal;
+  text-align: center;
+}
+
 /* ---------- Заглушка для десктопа ---------- */
 .ar-view__fallback {
   position: absolute;
