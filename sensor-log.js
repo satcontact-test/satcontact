@@ -226,6 +226,11 @@
           used: o.relLast.used ? 1 : 0, drift: r2(o.relDrift) });
       }
       if (!p || p.why !== o.why) gyroEvent('own-why', { why: o.why });
+      // 5-25: лента уходит быстро — свой гироскоп ведёт с калибровки (уход ленты по двум учениям подряд)
+      if (o.fast && (!p || !p.fast || p.fast.at !== o.fast.at)) {
+        gyroEvent('own-lead', { why: o.leadWhy, rate: r2(o.fast.rate), deg: r2(o.fast.deg), dtS: r1(o.fast.dtS),
+          rel: o.fast.relE != null ? r2(o.fast.relE) : null, own: o.fast.ownE != null ? r2(o.fast.ownE) : null });
+      }
     }
     gyro.prev = o;
     var st = o ? (o.running ? 1 : 0) + (o.axes === 'ok' ? 2 : 0) + (o.axes === 'mismatch' ? 4 : 0) + (o.lost ? 8 : 0) +
@@ -251,7 +256,9 @@
         'rotationRate alpha beta gamma, град/с. events: own-start (a b g — поза старта, ts — время прошлого события ' +
         'devicemotion в тех же единицах, drift — вычитаемый уход, град/мин), own-switch (deg — скачок ленты без компаса, ' +
         'peak — наибольшая скорость перед ним, limit — порог), own-axes, own-lost, own-drift (уход своего гироскопа), ' +
-        'rel-drift (уход ленты без компаса, по нему срок предупреждения), own-why (почему свой гироскоп не идёт: ' +
+        'rel-drift (уход ленты без компаса, по нему срок предупреждения), own-lead (why rel-fast — свой гироскоп ведёт с ' +
+        'калибровки: уход ленты по двум учениям подряд rate град/мин, deg град за dtS с; rel и own — ошибка ленты и своего ' +
+        'гироскопа на последнем промежутке, град), own-why (почему свой гироскоп не идёт: ' +
         'no-calibration, no-rotation-rate, no-relative, relative-absolute, axes, gap; пусто — идёт; axes-pending — идёт, оси ' +
         'сверяются)',
       written: gyro.written, dropped: gyro.written - gyro.size, events: gyro.events.slice(), rows: rows
@@ -442,6 +449,8 @@
                sticky: h.own.sticky, heading: r3(h.own.heading), jumps: h.own.jumps,
                drift: r3(h.own.drift), driftN: h.own.driftN, relDrift: r3(h.own.relDrift), relN: h.own.relN,
                hint: h.own.hint ? h.own.hint.shown : null, hintKind: h.own.hint ? h.own.hint.kind : null,
+               // 5-25: почему ведёт ('jump' | 'rel-fast'; на коде до 5-25 — undefined) и срок жёлтой строки, с
+               leadWhy: h.own.leadWhy, hintAfter: h.own.hint ? r3(h.own.hint.after) : null,
                calib: c && c.own != null ? r3(c.own) : null } : null };
   }
 
@@ -1057,6 +1066,31 @@
   var TARGET_NAMES = { sun: 'Солнце', moon: 'Луна', landmark: 'Ориентир' };
   function f1(v) { return (v < 0 ? '−' : '') + Math.abs(v).toFixed(1); }
 
+  // 5-25: свой гироскоп в живой строке — словами, без кодов (владелец 20.12 прочёл «нет (no-calibration), оси …» как
+  // «оси нет»); в файле журнала коды остаются (own-why, own-axes).
+  var OWN_WHY_WORDS = {
+    'no-calibration': 'ждёт калибровки',
+    'gap': 'датчик замолкал — ждёт калибровки',
+    'axes': 'оси не сошлись — выключен',
+    'no-rotation-rate': 'нет данных гироскопа — выключен',
+    'no-relative': 'нет ленты без компаса — выключен',
+    'relative-absolute': 'лента без компаса с компасом — выключен'
+  };
+  var OWN_LEAD_WORDS = { 'rel-fast': 'лента уходит быстро', 'jump': 'лента скакнула' };
+  /** Строка о своём гироскопе для живой строки: что он делает, оси, уход, скачки — по-русски. */
+  function ownLiveText(ow) {
+    var head;
+    if (ow.leading) head = 'ведёт' + (OWN_LEAD_WORDS[ow.leadWhy] ? ' (' + OWN_LEAD_WORDS[ow.leadWhy] + ')' : '');
+    else if (ow.running) head = 'сверка (картинку ведёт лента)';
+    else head = OWN_WHY_WORDS[ow.why] || 'не идёт';
+    // оси — пока о них есть что сказать: выключен не из-за осей (нет гироскопа, нет ленты) — про оси молчим
+    var off = ow.why === 'axes' || ow.why === 'no-rotation-rate' || ow.why === 'no-relative' || ow.why === 'relative-absolute';
+    var axes = off ? '' : ow.axes === 'ok' ? ', оси сошлись' : ow.axes === 'mismatch' ? ', оси не сошлись' : ', оси сверяются';
+    return 'свой гироскоп: ' + head + axes +
+      (ow.driftN ? ', уход ' + f1(ow.drift) + ' °/мин' : '') + (ow.relN ? ', лента уходит ' + f1(ow.relDrift) + ' °/мин' : '') +
+      (ow.jumps ? ', скачков ленты ' + ow.jumps : '');
+  }
+
   function updateLive() {
     if (!liveEl) return;
     var st;
@@ -1078,14 +1112,9 @@
         (gd.source === 'feed' ? ' (по лентам)' : ''));
       if (gd.tripped) lines.push('защита: сработала' + (gd.trip ? ' на ' + Math.round(gd.trip.rate) + ' °/с' : ''));
     }
-    // 5-23: свой гироскоп — оси, ведёт ли картинку, выученный уход
+    // 5-23: свой гироскоп — оси, ведёт ли картинку, выученный уход; 5-25 — словами, без кодов
     var ow = st.ar && st.ar.own;
-    if (ow) {
-      lines.push('свой гироскоп: ' + (ow.leading ? 'ведёт' : ow.running ? 'сверка' : 'нет' + (ow.why ? ' (' + ow.why + ')' : '')) +
-        ', оси ' + (ow.axes === 'ok' ? 'да' : ow.axes === 'mismatch' ? 'нет' : '…') +
-        (ow.driftN ? ', уход ' + f1(ow.drift) + ' °/мин' : '') + (ow.relN ? ', лента ' + f1(ow.relDrift) + ' °/мин' : '') +
-        (ow.jumps ? ', скачков ' + ow.jumps : ''));
-    }
+    if (ow) lines.push(ownLiveText(ow));
     // 5-24: лупа — ступень, зум камеры по дорожке и увеличение на экране (только когда лупа не 1× или камера не в 1×)
     var zl = zoomNow();
     if (zl && (zl.m > 1 || zl.c !== 1 || zl.s !== 1)) {

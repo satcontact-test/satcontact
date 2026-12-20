@@ -84,10 +84,15 @@
   const OWN_AXES_COS = 0.9;             // … направления поворота по ленте и по гироскопу совпадают не хуже (косинус)
   const OWN_AXES_SCALE_MIN = 0.8;       // … и масштаб «лента / гироскоп» в этих пределах (POCO 0,89, Samsung 0,99;
   const OWN_AXES_SCALE_MAX = 1.25;      //     радианы вместо градусов дали бы 57, нули — 0)
+  // 5-25: окно сверки выбирается по углу поворота, а не по скорости: прежде окно годилось только от 15 °/с, и при медленных
+  // поворотах (проба лупы POCO 20.12: половина времени — до 3 °/с) сверка шла дольше 100 с после калибровки, а до неё
+  // свой гироскоп не видит скачков ленты и не учит уход. Теперь окно — от самого позднего события ленты, после которого
+  // гироскоп повернулся на OWN_AXES_WIN_DEG, но не короче OWN_AXES_WIN_MIN_MS и не длиннее OWN_AXES_WIN_MAX_MS; скорость в
+  // окне — не больше OWN_AXES_RATE_MAX. Решение — прежнее (медиана окон, косинус, масштаб, знак каждой оси).
   const OWN_AXES_WIN_MIN_MS = 100;      // окно сверки — поворот ленты между двумя её событиями через столько…
-  const OWN_AXES_WIN_MAX_MS = 300;      // … но не дальше
-  const OWN_AXES_RATE_MIN = 15;         // окно годится при скорости поворота по гироскопу от … °/с
-  const OWN_AXES_RATE_MAX = 150;        // … до … °/с
+  const OWN_AXES_WIN_MAX_MS = 1000;     // … но не дальше
+  const OWN_AXES_WIN_DEG = 1.5;         // окно годится, когда гироскоп (для молчащего гироскопа — лента) повернулся на …°
+  const OWN_AXES_RATE_MAX = 150;        // … со скоростью не больше … °/с
   const OWN_AXES_AXIS_DEG = 15;         // по оси, вокруг которой набралось столько поворота, …
   const OWN_AXES_AXIS_MIN = 0.5;        // … масштаб «лента / гироскоп» не меньше этого (перевёрнутый знак — минус)
   // Выбор ленты после калибровки: по умолчанию картинку ведёт лента без компаса; если она скакнула относительно своего
@@ -119,7 +124,8 @@
   //   отметки за 15–25 с — медиана 2,7°); уход выучен — через HOLD_WARN_DEG / |остаток ухода на прошлом учении|, от
   //   HOLD_HINT_S до HOLD_HINT_LEARNED_S (поправка ухода по прошлому промежутку оставила за 45–70 с медиану 1,0°, 13 из 15
   //   пар до 2°; но уход POCO за минуты меняется с −5,5 до −9 °/мин, а промах прицела портит учение — прогон по записи:
-  //   при сроке 60 с были отметки с ошибкой 5–7° без предупреждения, при 40 с — нет).
+  //   при сроке 60 с были отметки с ошибкой 5–7° без предупреждения, при 40 с — нет). 5-25: так — после первого учения;
+  //   с двух учений срок по ожидаемому остатку, до OWN_HINT_MAX_S (ниже).
   // - Ведёт лента без компаса: её уход сайт узнаёт только по перекалибровке — до неё у POCO и Samsung он неразличим
   //   (у POCO лента уходит так же, как свой гироскоп, −6…−9 °/мин без скачков; у Samsung — около 0,7 °/мин). Поэтому
   //   первый раз — «Сверьте точность» через HOLD_HINT_S; дальше — по выученному уходу ленты: HOLD_WARN_DEG / |уход|,
@@ -130,14 +136,47 @@
   const HOLD_WARN_MIN_DPM = 0.5;
   const HOLD_WARN_MAX_S = 300;
   // Уход курса учится по двум калибровкам подряд: на сколько лента ушла от цели, делённое на время между ними. Свой
-  // гироскоп свой уход дальше вычитает (картинку он при этом не берёт — только после скачка ленты); у ленты без компаса уход
-  // только назначает срок предупреждения (среднее из последних трёх). Только если между калибровками не меньше
+  // гироскоп свой уход дальше вычитает; у ленты без компаса уход назначает срок предупреждения (среднее из последних трёх),
+  // а два учения подряд решают, не вести ли картинку своему гироскопу (5-25, ниже). Только если между калибровками не меньше
   // OWN_DRIFT_MIN_S (прицел рукой ±0,5° на 20 с — ±1,5 °/мин), не больше OWN_DRIFT_MAX_S, поворотов быстрее
   // HOLD_COMPARE_MAX_DPS не было (у ленты — и скачков) и уход не больше OWN_DRIFT_MAX_DPM (больше — прицел мимо цели).
   const OWN_DRIFT_MIN_S = 20;
   const OWN_DRIFT_MAX_S = 600;
   const OWN_DRIFT_MAX_DPM = 15;
   const OWN_DRIFT_GAIN = 0.5;           // со второго учения уход своего гироскопа поправляется на половину найденного остатка
+  // 5-25: лента без компаса уходит быстро — свой гироскоп ведёт картинку с калибровки, не дожидаясь скачка ленты (POCO:
+  // лента без компаса — тот же гироскоп без вычета ухода, −4,5…−12 °/мин). Три условия, все при калибровке:
+  // - уход ленты по двум учениям подряд (сумма ошибок на сумму времени) — от OWN_FAST_DPM °/мин и от OWN_FAST_DEG в сумме.
+  //   Промах прицела на средней калибровке в сумме пропадает, одно учение он подделывает (запись Samsung 19.12, промах
+  //   1,5° — −5,4 °/мин). Промахи не через раз (0, +d, 0, −d…) пара не гасит: на краях пары до 2·1,5° = 3°, и у Samsung
+  //   лента сама уходит до 2,4 °/мин (≈2° за пару) — поэтому от 5° в сумме;
+  // - на последнем промежутке (своё учение — этой калибровки и не первое, пара — свежая) свой гироскоп лучше ленты: по
+  //   величине ошибки — на OWN_FAST_BETTER_DEG и больше, или лента ушла от своего гироскопа в сторону своего ухода (знак
+  //   пары) на OWN_FAST_APART_DEG и больше. Промах прицела этой калибровки входит в обе ошибки одинаково: сравнение по
+  //   величинам он сдвигает (промах против ухода ленты делает свой «не лучше» — проверяющий, круг 2: проба лупы 20.12 без
+  //   нажатия на 84,1 с — переход на калибровку позже, в миг «↻» 4,7° вместо 1,65°), а разность r.e − d.e — нет. Одна
+  //   разность Samsung не держит (её даёт и сдвиг своего от прежнего промаха): с порогом 1° — 1 из 36 вариантов с
+  //   промахами, поэтому — «или» с большим порогом: у Samsung разность до 2,0° (промахи ±1,5° не через раз), у POCO 2,3–3,7° (подставной 2,3–3,5°, проба лупы 3,7°);
+  // - оси сошлись.
+  // Решение — до выхода из AR (как после скачка). Прогон (tasks/5-25-work/): POCO 20.12, проба лупы — ведёт с калибровки 3
+  // (пара −5,7 °/мин и 6,0°; лента −2,7°, свой −0,3° на последнем промежутке); «что было бы» без одного-двух нажатий — 51
+  // вариант — с той же калибровки, что код без сравнения (2978790); подставной POCO проверяющего (36 вариантов, нажатия по
+  // жёлтой строке, промахи ±1°) — после второй «↻» 21, третьей 10, четвёртой 5 (пара к второй-третьей меньше 5°); Samsung —
+  // ни разу: журналы 20.12, записи 19.12 во всех режимах и с промахами ±1 и ±1,5° не через раз (36 вариантов; код без
+  // сравнения — 16 из 36, с одной разностью от 1° — 1, с одним сравнением по величинам — 0).
+  const OWN_FAST_DPM = 3;
+  const OWN_FAST_DEG = 5;
+  const OWN_FAST_BETTER_DEG = 1;
+  const OWN_FAST_APART_DEG = 3;
+  // 5-25: срок жёлтой строки, когда ведёт свой гироскоп и уход выучен не раз, — HOLD_WARN_DEG / ожидаемый остаток ухода
+  // (наибольший из двух последних учений), от HOLD_HINT_S до OWN_HINT_MAX_S. Предел — по прогону «что было бы»
+  // (tasks/5-25-work/, журналы POCO 20.12 без одного-двух нажатий, 51 вариант): уход нового кода меняется от учения к учению
+  // (остатки −0,5, +3,8, −1,8, −3,4, −2,9 °/мин в пробе лупы), и после спокойных учений ошибка доходит до 3° через 47–50 с;
+  // при пределе 45 с — ни разу до строки (оценка в миг строки до 2,9°), при 50 и 60 с — 3 раза. Честность важнее редкости.
+  // После поворота быстрее HOLD_COMPARE_MAX_DPS с калибровки и если на этой калибровке уход не учился (остаток давний) —
+  // правило 5-23 (не позже HOLD_HINT_LEARNED_S): остаток учился на промежутках без быстрых поворотов, после рывка и давний
+  // он ничего не обещает.
+  const OWN_HINT_MAX_S = 45;
   const ORBITS_RETRY_MS = 5000;         // как часто повторять загрузку орбит, пока их нет
   // Калибровка по ориентиру на карте. Пороги — по точности места (accuracy GPS-сервиса, метры), а не по слову «gps»:
   // ошибка азимута на ориентир ≈ atan(ошибка места / расстояние до ориентира).
@@ -1539,10 +1578,14 @@
    * peak — наибольшая скорость со сверки; lastD — последняя разность. leading — после скачка
    * ленты картинку ведёт свой гироскоп; jump — { deg, at } последнего скачка, jumps — сколько их было; lost — { at, gapMs }
    * — поза потеряна (не было событий), lostLed — в тот миг вёл свой гироскоп. drift — выученный уход курса, °/с
-   * (вычитается), driftN — сколько раз учился, driftLast — { e, dtS, rate } последнего учения. why — почему свой
-   * гироскоп сейчас не идёт. cal — прошлая калибровка для учения ухода ленты без компаса { at, relCorr, jumps0, maxW };
-   * relDrift, relN, relLast — её выученный уход (°/с, среднее), сколько раз, последнее учение. lastWall — Date.now()
-   * прошлого события devicemotion (потеря позы по времени).
+   * (вычитается), driftN — сколько раз учился, driftLast — { e, dtS, rate } последнего учения, driftPrev — учения перед
+   * ним. why — почему свой гироскоп сейчас не идёт. cal — прошлая калибровка для учения ухода ленты без компаса
+   * { at, relCorr, jumps0, maxW, n }; calN — сколько было калибровок (n — номер этой); relDrift, relN, relLast — её
+   * выученный уход (°/с, среднее), сколько раз, последнее учение; relPrev — последнее годное учение { e, dtS, n } (null —
+   * цепочка учений прервалась), relPair — два годных учения подряд { e, dtS, rate, n }: сумма ошибок, времени, уход °/с.
+   * fast — лента уходит быстро, свой гироскоп ведёт с калибровки (5-25) { rate °/мин, deg, dtS, at }; leadWhy — почему
+   * свой гироскоп ведёт: 'jump' (скачок ленты) | 'rel-fast' | ''. lastWall — Date.now() прошлого события devicemotion
+   * (потеря позы по времени).
    */
   function newOwnState() {
     return { axes: 'pending', axesSum: { n: 0, deg: 0, fdeg: 0, cos: [], scale: [],
@@ -1552,8 +1595,9 @@
       R: null, angles: null, startedAt: 0, startTs: null, startAngles: null, seq: 0, corr: null, maxW: 0,
       ref: null, refT: 0, peak: 0, lastD: null,
       leading: false, jump: null, jumps: 0, lost: null, lostLed: false,
-      drift: 0, driftN: 0, driftLast: null, why: 'no-calibration',
-      cal: null, relDrift: 0, relN: 0, relLast: null, lastWall: 0 };
+      drift: 0, driftN: 0, driftLast: null, driftPrev: null, why: 'no-calibration',
+      cal: null, calN: 0, relDrift: 0, relN: 0, relLast: null, relPrev: null, relPair: null, fast: null, leadWhy: '',
+      lastWall: 0 };
   }
 
   /** Время события, мс: event.timeStamp (шкала performance.now), а без него — Date.now(). Одна шкала на все ленты. */
@@ -1591,7 +1635,8 @@
     var wm = [(w[0] + prevW[0]) / 2, (w[1] + prevW[1]) / 2, (w[2] + prevW[2]) / 2];   // средняя за шаг
     own.cum = [own.cum[0] + wm[0] * s, own.cum[1] + wm[1] * s, own.cum[2] + wm[2] * s];
     own.hist.push({ t: t, v: own.cum });
-    while (own.hist.length > 2 && t - own.hist[1].t > 1000) own.hist.shift();
+    // история — не короче окна сверки осей (с запасом)
+    while (own.hist.length > 2 && t - own.hist[1].t > OWN_AXES_WIN_MAX_MS + 200) own.hist.shift();
     if (!own.R) return;
     ownStep(wm, s);
     // сверка скачков и в миг события гироскопа — с последними углами ленты: у неподвижного телефона Chrome событий ленты
@@ -1668,32 +1713,50 @@
     return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : null;
   }
 
+  /** Длина вектора из трёх чисел. */
+  function len3(v) { return Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+
   /**
-   * Сверка осей: поворот ленты без компаса между её событиями через OWN_AXES_WIN_MIN_MS…OWN_AXES_WIN_MAX_MS (в осях
-   * телефона, °/с) против интеграла rotationRate за то же время. Окна — по скорости гироскопа OWN_AXES_RATE_MIN…MAX
-   * (выбор по ленте завысил бы масштаб «лента / гироскоп»). Набралось OWN_AXES_DEG поворота и не меньше OWN_AXES_MIN_WIN
-   * окон — решение по середине (медиане) окон: совпадение направлений (косинус) и масштаб; медиана, а не сумма, — чтобы
-   * скачок самой ленты в одном-двух окнах (POCO) не решал за всё. Поворот ленты в её годных окнах копится отдельно:
-   * лента повернулась на 2·OWN_AXES_DEG, а гироскоп молчит (нули, радианы) — оси «не сошлись».
+   * Сверка осей: поворот ленты без компаса между её событиями (в осях телефона, °/с) против интеграла rotationRate за то
+   * же время. Окно (5-25) — от самого позднего события ленты не ближе OWN_AXES_WIN_MIN_MS и не дальше OWN_AXES_WIN_MAX_MS,
+   * после которого гироскоп повернулся на OWN_AXES_WIN_DEG; скорость — не больше OWN_AXES_RATE_MAX. Окно выбирается по
+   * гироскопу: выбор по ленте завысил бы масштаб «лента / гироскоп». Набралось OWN_AXES_DEG поворота и не меньше
+   * OWN_AXES_MIN_WIN окон — решение по середине (медиане) окон: совпадение направлений (косинус) и масштаб; медиана, а не
+   * сумма, — чтобы скачок самой ленты в одном-двух окнах (POCO) не решал за всё. Поворот ленты копится отдельно (окно —
+   * по ленте, если по гироскопу его нет): лента повернулась на 2·OWN_AXES_DEG, а гироскоп молчит (нули, радианы) — оси
+   * «не сошлись».
    */
   function ownAxesStep(F, t) {
     var tr = own.relTrail;
     tr.push({ t: t, m: F });
     while (tr.length > 1 && t - tr[0].t > OWN_AXES_WIN_MAX_MS) tr.shift();
-    var ref = null;
-    for (var i = tr.length - 2; i >= 0; i--) {
-      if (t - tr[i].t >= OWN_AXES_WIN_MIN_MS) { ref = tr[i]; break; }
+    var c1 = ownCumAt(t);
+    if (!c1) return;
+    var ref = null, c0 = null, byGyro = false, i, c;
+    for (i = tr.length - 2; i >= 0; i--) {
+      if (t - tr[i].t < OWN_AXES_WIN_MIN_MS) continue;
+      c = ownCumAt(tr[i].t);
+      if (!c) break;                            // истории гироскопа на этот миг нет — и раньше нет
+      if (len3([c1[0] - c[0], c1[1] - c[1], c1[2] - c[2]]) >= OWN_AXES_WIN_DEG) { ref = tr[i]; c0 = c; byGyro = true; break; }
     }
-    if (!ref) return;
+    if (!ref) {
+      // гироскоп за окно почти не повернулся: окно по ленте — только для счёта «лента вертится, а гироскоп молчит»
+      for (i = tr.length - 2; i >= 0; i--) {
+        if (t - tr[i].t < OWN_AXES_WIN_MIN_MS) continue;
+        if (len3(vectorOfRotation(mat3Mul(mat3T(tr[i].m), F))) * RAD >= OWN_AXES_WIN_DEG) { ref = tr[i]; break; }
+      }
+      if (!ref) return;
+      c0 = ownCumAt(ref.t);
+      if (!c0) return;
+    }
     var dtS = (t - ref.t) / 1000;
-    var c0 = ownCumAt(ref.t), c1 = ownCumAt(t);
-    if (!c0 || !c1) return;
     var vg = [(c1[0] - c0[0]) / dtS, (c1[1] - c0[1]) / dtS, (c1[2] - c0[2]) / dtS];
-    var wg = Math.sqrt(vg[0] * vg[0] + vg[1] * vg[1] + vg[2] * vg[2]);
+    var wg = len3(vg);
     var v = vectorOfRotation(mat3Mul(mat3T(ref.m), F));
     var vf = [v[0] * RAD / dtS, v[1] * RAD / dtS, v[2] * RAD / dtS];
-    var wf = Math.sqrt(vf[0] * vf[0] + vf[1] * vf[1] + vf[2] * vf[2]);
-    var gOk = wg >= OWN_AXES_RATE_MIN && wg <= OWN_AXES_RATE_MAX, fOk = wf >= OWN_AXES_RATE_MIN && wf <= OWN_AXES_RATE_MAX;
+    var wf = len3(vf);
+    var gOk = byGyro && wg <= OWN_AXES_RATE_MAX;
+    var fOk = wf * dtS >= OWN_AXES_WIN_DEG && wf <= OWN_AXES_RATE_MAX;
     if (!gOk && !fOk) return;
     var S = own.axesSum;
     if (fOk) S.fdeg += wf * dtS;
@@ -1793,6 +1856,7 @@
   function ownLead() {
     own.leading = true;
     ownSticky = true;
+    if (!own.leadWhy) own.leadWhy = 'jump';
     if (calibState === 'rendering' && holdMode === 'gyro' && holdCalib && holdCalib.own != null) {
       calibrationDelta = holdCalib.own;
       setPictureFeed('own');
@@ -1816,7 +1880,12 @@
     if (dtS < OWN_DRIFT_MIN_S || dtS > OWN_DRIFT_MAX_S || own.maxW > HOLD_COMPARE_MAX_DPS) return;
     var e = wrap180(sensorHeading('own') + own.corr - trueAzimuth);    // плюс — свой гироскоп показал курс больше
     var rate = e / dtS;
+    own.driftPrev = own.driftLast;
     own.driftLast = { e: e, dtS: dtS, rate: rate, used: Math.abs(rate) * 60 <= OWN_DRIFT_MAX_DPM };
+    // 5-25: first — учение без вычтенного ухода: его rate — весь уход, а не остаток (для срока строки не годится); n — номер
+    // калибровки, на которой учились (эта калибровка получит номер calN + 1)
+    own.driftLast.first = !own.driftN;
+    own.driftLast.n = own.calN + 1;
     if (!own.driftLast.used) return;
     var lim = OWN_DRIFT_MAX_DPM / 60;
     // первое учение — целиком (смещение нуля у POCO большое), дальше — наполовину: промах прицела на одной из двух
@@ -1827,10 +1896,13 @@
 
   /**
    * Уход ленты без компаса с прошлой калибровки (own.cal): на сколько её курс с прошлой поправкой разошёлся с целью, делённое
-   * на время. Только для срока предупреждения: картинку по ленте он не правит. Среднее из этого и двух прошлых.
+   * на время. Назначает срок предупреждения (среднее из этого и двух прошлых); картинку по ленте он не правит. Два годных
+   * учения подряд (5-25) — own.relPair: по нему ownFastCheck решает, не вести ли картинку своему гироскопу.
    */
   function relLearn(trueAzimuth) {
     var c = own.cal;
+    var prev = own.relPrev;
+    own.relPrev = null;                 // учение не пройдёт — цепочка прервалась: пара только из промежутков подряд
     if (!c || c.relCorr == null || !feedAngles.relative || relativeIsCompass) return;
     var dtS = (Date.now() - c.at) / 1000;
     if (dtS < OWN_DRIFT_MIN_S || dtS > OWN_DRIFT_MAX_S || c.maxW > HOLD_COMPARE_MAX_DPS || own.jumps !== c.jumps0) return;
@@ -1841,6 +1913,32 @@
     var w = Math.min(own.relN, 2);
     own.relDrift = (own.relDrift * w + rate) / (w + 1);
     own.relN++;
+    own.relPrev = { e: e, dtS: dtS, n: c.n };
+    // прошлое годное учение — с прошлой калибровки на эту (номер на один меньше): промах прицела на ней в сумме пропадает
+    if (prev && prev.n === c.n - 1) {
+      own.relPair = { e: prev.e + e, dtS: prev.dtS + dtS, rate: (prev.e + e) / (prev.dtS + dtS), n: c.n };
+    }
+  }
+
+  /**
+   * 5-25: при калибровке — не вести ли картинку своему гироскопу, не дожидаясь скачка ленты: два учения ухода ленты подряд
+   * дали от OWN_FAST_DPM °/мин и от OWN_FAST_DEG в сумме, свой уход выучен, оси сошлись. Решение — до выхода из AR
+   * (ownSticky, как после скачка); картинку свой гироскоп берёт тут же, в этой калибровке (ownStart, chooseHold).
+   */
+  function ownFastCheck() {
+    var p = own.relPair;
+    if (ownSticky || !p || own.axes !== 'ok' || !own.driftN) return;
+    if (Math.abs(p.rate) * 60 < OWN_FAST_DPM || Math.abs(p.e) < OWN_FAST_DEG) return;
+    // на последнем промежутке свой гироскоп (уход вычтен) лучше ленты — по величине ошибки или по разности (см. у
+    // OWN_FAST_APART_DEG); пара — свежая (учения этой калибровки), своё учение — этой калибровки и не первое
+    var d = own.driftLast, r = own.relLast;
+    if (!own.cal || p.n !== own.cal.n || !d || d.first || !d.used || d.n !== own.calN + 1 || !r) return;
+    var apart = r.e - d.e;               // промах этой калибровки в разности пропадает
+    if (Math.abs(r.e) - Math.abs(d.e) < OWN_FAST_BETTER_DEG &&
+        !(Math.sign(apart) === Math.sign(p.e) && Math.abs(apart) >= OWN_FAST_APART_DEG)) return;
+    ownSticky = true;
+    own.leadWhy = 'rel-fast';
+    own.fast = { rate: p.rate * 60, deg: p.e, dtS: p.dtS, at: Date.now(), relE: r.e, ownE: d.e };
   }
 
   /** Через сколько секунд после калибровки предупреждать, если картинку ведёт лента feed ('own' | 'relative'). */
@@ -1848,10 +1946,19 @@
     if (feed === 'own') {
       if (!own.driftN) return HOLD_HINT_S;
       if (own.driftN === 1) return HOLD_HINT_LEARNED_S;
-      // уход выучен не раз: срок — по тому, сколько ухода ещё оставалось на прошлом учении (большой остаток — учение
-      // ненадёжно: промах прицела, уход меняется), но не дольше HOLD_HINT_LEARNED_S
-      var res = Math.max(Math.abs(own.driftLast ? own.driftLast.rate : 0) * 60, HOLD_WARN_MIN_DPM);
-      return Math.max(HOLD_HINT_S, Math.min(HOLD_HINT_LEARNED_S, HOLD_WARN_DEG / res * 60));
+      var last = Math.abs(own.driftLast ? own.driftLast.rate : 0) * 60;
+      // после поворота быстрее HOLD_COMPARE_MAX_DPS с калибровки или если на этой калибровке уход не учился (рывок, пауза,
+      // короткий промежуток — остаток давний) — правило 5-23: по остатку прошлого учения, не позже HOLD_HINT_LEARNED_S
+      var fresh = !!own.driftLast && own.driftLast.n === own.calN;
+      if (!fresh || (own.cal && own.cal.maxW > HOLD_COMPARE_MAX_DPS)) {
+        return Math.max(HOLD_HINT_S, Math.min(HOLD_HINT_LEARNED_S, HOLD_WARN_DEG / Math.max(last, HOLD_WARN_MIN_DPM) * 60));
+      }
+      // 5-25: уход выучен не раз — по ожидаемому остатку: наибольший из двух последних учений (большой остаток — учение
+      // ненадёжно: промах прицела, уход меняется); не дольше OWN_HINT_MAX_S. Первое учение (без вычтенного ухода) остатком
+      // не считается.
+      var prev = own.driftPrev && !own.driftPrev.first ? Math.abs(own.driftPrev.rate) * 60 : 0;
+      var res = Math.max(last, prev);
+      return res > 0 ? Math.max(HOLD_HINT_S, Math.min(OWN_HINT_MAX_S, HOLD_WARN_DEG / res * 60)) : OWN_HINT_MAX_S;
     }
     if (!own.relN) return HOLD_HINT_S;
     var r = Math.max(Math.abs(own.relDrift) * 60, HOLD_WARN_MIN_DPM);
@@ -1969,7 +2076,10 @@
       diff: o.lastD, ref: o.ref, jump: o.jump ? Object.assign({}, o.jump) : null, jumps: o.jumps,
       lost: o.lost ? Object.assign({}, o.lost) : null,
       drift: o.drift * 60, driftN: o.driftN, driftLast: o.driftLast ? Object.assign({}, o.driftLast) : null,
+      driftPrev: o.driftPrev ? Object.assign({}, o.driftPrev) : null,
       relDrift: o.relDrift * 60, relN: o.relN, relLast: o.relLast ? Object.assign({}, o.relLast) : null,
+      relPair: o.relPair ? { e: o.relPair.e, dtS: o.relPair.dtS, rate: o.relPair.rate * 60, n: o.relPair.n } : null,
+      fast: o.fast ? Object.assign({}, o.fast) : null, leadWhy: o.leadWhy, calN: o.calN,
       hint: { shown: driftHint.shown, quick: driftHint.quick, after: driftHint.after, kind: driftHint.kind,
         feed: driftHint.feed, target: lastCalibTarget },
       limits: { jumpDeg: HOLD_JUMP_DEG, compareMaxDps: HOLD_COMPARE_MAX_DPS, quietDps: HOLD_QUIET_DPS,
@@ -1977,7 +2087,9 @@
         maxGapMs: OWN_MAX_GAP_MS, axesDeg: OWN_AXES_DEG, axesCos: OWN_AXES_COS,
         axesScale: [OWN_AXES_SCALE_MIN, OWN_AXES_SCALE_MAX], axesMinWin: OWN_AXES_MIN_WIN, jumpFastK: HOLD_JUMP_FAST_K,
         driftMinS: OWN_DRIFT_MIN_S, driftMaxDpm: OWN_DRIFT_MAX_DPM, warnDeg: HOLD_WARN_DEG, warnMinDpm: HOLD_WARN_MIN_DPM,
-        warnMaxS: HOLD_WARN_MAX_S }
+        warnMaxS: HOLD_WARN_MAX_S, fastDpm: OWN_FAST_DPM, fastDeg: OWN_FAST_DEG, fastBetterDeg: OWN_FAST_BETTER_DEG,
+        fastApartDeg: OWN_FAST_APART_DEG, hintOwnMaxS: OWN_HINT_MAX_S,
+        axesWinDeg: OWN_AXES_WIN_DEG, axesWinMaxMs: OWN_AXES_WIN_MAX_MS }
     };
   }
 
@@ -2413,6 +2525,8 @@
    * удержания (chooseHold) со своей поправкой. targetId — цель; у ориентира запоминается, где рисовать его метку.
    * Свой гироскоп (5-23): сначала учит уход с прошлой калибровки, потом стартует с позы ленты без компаса — его поправка
    * той же функцией курса (sensorHeading). Быструю перекалибровку (кнопка «↻ <цель>») зовут, когда AR уже рисует.
+   * 5-25: после учения — не вести ли картинку своему гироскопу (ownFastCheck); переход только здесь, при калибровке:
+   * обе ленты в этот миг поправлены на одну цель, картинка не прыгает.
    */
   function applyCalibration(trueAzimuth, targetId) {
     var pre = sensorState.feed || 'absolute';        // лента, по которой калибровали (до калибровки)
@@ -2424,10 +2538,12 @@
     if (feedAngles[other]) calib[other] = calibDelta(trueAzimuth, sensorHeading(other));
     ownLearn(trueAzimuth);
     relLearn(trueAzimuth);
+    ownFastCheck();
     ownStart();
     if (own.R) calib.own = calibDelta(trueAzimuth, sensorHeading('own'));
     own.corr = calib.own;
-    own.cal = { at: calib.at, relCorr: calib.relative, jumps0: own.jumps, maxW: 0 };
+    own.calN++;
+    own.cal = { at: calib.at, relCorr: calib.relative, jumps0: own.jumps, maxW: 0, n: own.calN };
     holdCalib = calib;
     lastCalibTarget = CALIB_TARGETS[targetId] ? targetId : null;
     var feed = chooseHold(pre);
