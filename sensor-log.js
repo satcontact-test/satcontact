@@ -42,6 +42,10 @@
  * сверяется лупа сайта (SatContactAr.getCamera().zoom): ступень, зум камеры по настройке дорожки, запрошенный зум камеры,
  * увеличение на экране, работает ли зум камеры; первый шаг после входа в AR и каждая перемена — событие с t и n строки
  * записи. Мест, целей и времени суток в нём нет. «Снимок» учитывает увеличение картинки на экране (лупа 4×).
+ * С задачи 5-08 — угол экрана (телефон боком): у каждой отметки и «Снимка» поле screenAngle (screen.orientation.angle, как его
+ * берёт AR: SatContactAr.getHints().screenAngle), в camera — угол кадра AR; поворот экрана при открытом AR — событие
+ * screen-turn непрерывной записи (from — прежний угол, null — первый шаг после входа в AR, если телефон уже боком; to — новый;
+ * w, h — окно, CSS px).
  *
  * Без консоли: если тег скрипта дописан в копию (make_copy.py --inject-log), открыть на телефоне адрес
  * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Камера» (опыт 5-10), «Сохранить». То же из консоли:
@@ -305,6 +309,28 @@
     };
   }
 
+  /* ---------- угол экрана (задача 5-08) ----------
+   * Угол — как его берёт AR (SatContactAr.getHints().screenAngle); у кода без него — screen.orientation.angle. На каждом шаге
+   * непрерывной записи (AR открыт) — событие screen-turn, если угол сменился; на первом шаге после входа — если телефон уже
+   * боком (from: null). */
+  var screenLog = { prev: null };
+  function screenAngleNow() {
+    try {
+      var h = window.SatContactAr && window.SatContactAr.getHints ? window.SatContactAr.getHints() : null;
+      if (h && typeof h.screenAngle === 'number') return h.screenAngle;
+    } catch (err) { /* нет — ниже */ }
+    var so = window.screen && window.screen.orientation;
+    return so && typeof so.angle === 'number' ? so.angle : null;
+  }
+  function screenStep() {
+    var a = screenAngleNow();
+    if (a == null) return;
+    var p = screenLog.prev;
+    screenLog.prev = a;
+    if (p === a || (p === null && a === 0)) return;
+    trackEvent('screen-turn', { from: p, to: a, w: window.innerWidth, h: window.innerHeight });
+  }
+
   /** Привязка к записи: время от её начала и число уже записанных строк (следующая строка получит этот номер). */
   function trackRef() {
     return track.t0 == null ? null : { t: Date.now() - track.t0, n: track.written };
@@ -333,11 +359,13 @@
       if (open && track.t0 == null) track.t0 = now;
       trackEvent(open ? 'ar-open' : 'ar-close');
       if (!open) zoomLog.open = false;          // 5-24: следующий вход — снова событие open раздела zoom
+      if (!open) screenLog.prev = null;         // 5-08: следующий вход — угол заново (боком — событие с from: null)
     }
     var st = track.step;
     track.step = newStep();
     if (!open) return;
     zoomStep(now);                  // 5-24: лупа — событие с номером строки этого шага
+    screenStep();                   // 5-08: поворот экрана — событие screen-turn
     var a = abs.length ? abs[abs.length - 1] : null, r = rel.length ? rel[rel.length - 1] : null;
     var h = null;
     try { h = window.SatContactAr && window.SatContactAr.getHold ? window.SatContactAr.getHold() : null; } catch (err) { h = null; }
@@ -379,7 +407,8 @@
         '1 гироскоп, 2 компас; g — защита, сумма: 1 сработала, 2 строка о рывке на экране, 4 скорость от devicemotion, ' +
         '8 скорость по лентам, 16 строка расхождения лент; gmax — наибольшая скорость после «Зафиксировать», град/с; ' +
         'div — расхождение лент «компас − гироскоп», град. events: n — номер строки (с начала записи), kind — ar-open, ' +
-        'ar-close, fix, recalib, hold, mark, snap, camera, guard; mark — номер отметки в marks',
+        'ar-close, fix, recalib, hold, mark, snap, camera, guard, screen-turn (5-08: поворот экрана; from, to — угол экрана, ' +
+        'градусы, from null — первый шаг после входа, телефон уже боком; w, h — окно, CSS px); mark — номер отметки в marks',
       written: track.written, dropped: track.written - track.size, open: track.open,
       limitDps: g ? g.limitDps : null,
       motion: { events: track.motion.events, rated: track.motion.rated, permission: g && g.motion ? g.motion.permission : null },
@@ -472,6 +501,8 @@
       // 5-07: обе ленты отдельно (лента с компасом — deviceorientationabsolute, без компаса — deviceorientation) и режим AR
       feeds: { absolute: feedRec(abs), relative: feedRec(rel) },
       ar: holdInfo(),
+      // 5-08: угол экрана в миг отметки (null — браузер угла не даёт)
+      screenAngle: screenAngleNow(),
       // 5-21: место отметки в непрерывной записи — время от её начала и номер строки (null — AR ещё не открывали).
       // Имя trackAt, а не track: у отметки «Камера» поле track — дорожка камеры (его читает tasks/5-19-work/logread.py)
       trackAt: trackRef()
@@ -549,7 +580,9 @@
                      // 5-24: во сколько раз картинка кадра крупнее обычной (лупа: зум камеры × увеличение на экране)
                      zoom: params.zoom > 0 ? params.zoom : 1,
                      // с 5-06: метка ориентира этого кадра — { azimuth, elevation, x, y, visible } в px холста
-                     landmarkScreen: r.getLandmark ? r.getLandmark() : null };
+                     landmarkScreen: r.getLandmark ? r.getLandmark() : null,
+                     // 5-08: угол экрана кадра (телефон боком — метки в осях экрана); старый код угла не передаёт — 0
+                     screenAngle: typeof params.screenAngle === 'number' ? params.screenAngle : 0 };
         if (tap.pendingSnap) { var job = tap.pendingSnap; tap.pendingSnap = null; job(composite()); }
       } catch (err) { tap.error = String(err); }
       return res;
@@ -595,7 +628,8 @@
       out.arCameraEl = r3(Math.asin(clamp1(-mm[8])) * RAD);
       out.camera = { fovLongDeg: tap.last.fovLongDeg, stream: [tap.last.streamWidth, tap.last.streamHeight],
                      focalPx: r3(tap.last.focalPx), view: [tap.last.viewWidth, tap.last.viewHeight],
-                     zoom: r3(tap.last.zoom), magnifier: zoomNow() };   // 5-24: лупа кадра (фокус уже × zoom) и её состояние
+                     zoom: r3(tap.last.zoom), magnifier: zoomNow(),     // 5-24: лупа кадра (фокус уже × zoom) и её состояние
+                     screenAngle: tap.last.screenAngle };               // 5-08: угол экрана кадра
       out.feed = window.SatContactAr && window.SatContactAr.getSensorState ? window.SatContactAr.getSensorState().feed : null;
       out.satellitesInFrame = tap.last.satellites;
       // Матрица кадра AR (Rᵀ, построчно) и место метки ориентира на экране — по ним начальник считает настоящий угол
@@ -1147,7 +1181,7 @@
       marks.length = 0; records.length = 0;
       track.head = 0; track.size = 0; track.written = 0; track.events = []; track.t0 = track.open ? Date.now() : null;
       gyro.head = 0; gyro.size = 0; gyro.written = 0; gyro.events = []; gyro.step = []; gyro.prev = null;
-      zoomLog.events = []; zoomLog.prev = null; zoomLog.open = false;
+      zoomLog.events = []; zoomLog.prev = null; zoomLog.open = false; screenLog.prev = null;
       return 'очищено';
     },
     _derive: derive

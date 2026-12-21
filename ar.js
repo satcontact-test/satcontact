@@ -186,6 +186,17 @@
   const LANDMARK_SHIFT_M = 5;           // сдвиг снимка или места для оценки близкого ориентира (5 м на 300 м — 0,95°)
   const LANDMARK_MOVE_M = 50;           // ушли от места выбора дальше — ориентир не предлагается
   const LIVE_DELTA_MS = 100;            // живая разность в панели калибровки обновляется не чаще
+  // Восход спутника в фокусе, пока он под горизонтом (задача 5-08, Р3.3): первый миг, когда высота станет ≥ 0, — расчёт
+  // положений tle.js (computeSatellite) на RISE_SEARCH_H часов вперёд с шагом RISE_STEP_LEO_S у спутников с периодом до
+  // RISE_LEO_PERIOD_MIN (низкие: пролёт над горизонтом — минуты) и RISE_STEP_S у остальных, затем делением пополам до 1 с.
+  // Поиск идёт кусками по RISE_CHUNK шагов (следующий кусок — таймером), чтобы картинка не замирала. Место сдвинулось
+  // дальше RISE_MOVE_KM — ищется заново.
+  const RISE_SEARCH_H = 24;
+  const RISE_STEP_LEO_S = 20;
+  const RISE_STEP_S = 60;
+  const RISE_LEO_PERIOD_MIN = 225;
+  const RISE_CHUNK = 300;
+  const RISE_MOVE_KM = 10;
 
   /* ====== DOM ====== */
   let elVideo, elCanvas, elCanvasGL, elBack, elShowAll;
@@ -205,6 +216,7 @@
   let elArGpsIndicator, elArGpsCoords, elArGpsSrc, elArGpsAge, elArGpsNetBtn;
   let magnifierButtons = [];        // кнопки лупы: в панели калибровки и при показе спутников (одна ступень на обе)
   let elViewZoomBtn;                // 5-24: лупа при показе спутников — в правой панели, видна после «Зафиксировать»
+  let elFocusNote, elFocusRise, elFocusObs;   // 5-08: верхняя строка фокуса — восход и возраст наблюдения McCants
 
   /* ====== Состояние ====== */
   let active = false;
@@ -301,6 +313,18 @@
   // После калибровки по ориентиру — где рисовать его метку: { azimuth, elevation, distance }; высота — где была ось
   // камеры (прицел) в момент нажатия «Зафиксировать».
   let landmarkFix = null;
+
+  /* ====== Подсказки (задача 5-08) ====== */
+  // Метка тела калибровки: после калибровки по Солнцу или Луне — { id, azimuth, elevation } этого тела сейчас (медленный
+  // цикл); после калибровки по ориентиру и до калибровки — null (у ориентира своя метка, landmarkFix).
+  let calibBody = null;
+  // Восход спутника в фокусе под горизонтом: { noradId, lat, lon, geo, status: 'searching' | 'rise' | 'none', riseMs,
+  // startedMs } или null; riseToken — номер поиска (запоздавший кусок прошлого поиска новый не трогает).
+  let riseState = null;
+  let riseToken = 0;
+  let riseTimerId = null;
+  let arrowSpacePx = null;          // свободное место вокруг прицела для стрелки, px (measureArrowSpace); null — неизвестно
+  let arrowRects = [];              // видимые строки и кнопки поверх холста — [{ l, t, r, b }] в px холста (для стрелки)
 
   /* ====== Аудио ====== */
   let audioCtx = null;
@@ -549,6 +573,19 @@
   function refreshOrientationMatrix() {
     var alpha = sensorState.alpha - calibrationDelta - magneticDeclination;
     computeOrientationMatrix(alpha, sensorState.beta, sensorState.gamma);
+  }
+
+  /**
+   * Угол экрана, градусы 0…360 (задача 5-08, Р3.6): на сколько телефон повёрнут против часовой стрелки от естественного
+   * (портретного) положения — screen.orientation.angle; где его нет — window.orientation (старые браузеры; −90 → 270);
+   * нет и его — 0. Углы датчиков ориентации от поворота экрана не зависят (они в осях телефона); на угол экрана
+   * поворачивает свою матрицу рисования ar-render.js (screenMatrixOf). Читается в каждом кадре: событие поворота не нужно.
+   */
+  function screenAngleDeg() {
+    var so = window.screen && window.screen.orientation;
+    var a = so && typeof so.angle === 'number' ? so.angle : (typeof window.orientation === 'number' ? window.orientation : 0);
+    a = ((a % 360) + 360) % 360;
+    return isFinite(a) ? a : 0;
   }
 
   /**
@@ -2561,6 +2598,7 @@
     }
 
     refreshOrientationMatrix();
+    refreshCalibBody();             // 5-08: метка Солнца или Луны — с первого кадра после калибровки по нему
     resetHoldWarn();
     resetJerk();                    // новая калибровка снимает защиту от рывков
     clearCelestialAvailTimer();
@@ -2746,9 +2784,35 @@
     }
     var heading = sensorHeading();
     var delta = wrap180(pos.azimuth - heading);
+    // 5-08 (Р3.3): где цель — высота словами; пока цель не в кадре — стрелка перед строкой (куда повернуть телефон: то же
+    // направление, что у стрелки из прицела, по нынешней картинке — до калибровки по компасу) и слова «не в кадре»
+    var fh = frameHint(pos.azimuth, pos.elevation);
+    var off = !!(fh && !fh.inFrame && fh.dirDeg != null);
     elCalibDelta.textContent = 'Азимут цели ' + formatDeg(pos.azimuth) + ' · камера ' + formatDeg(heading) +
-      ' · разница ' + (delta >= 0 ? '+' : '−') + formatDeg(Math.abs(delta));
+      ' · разница ' + (delta >= 0 ? '+' : '−') + formatDeg(Math.abs(delta)) + ' · высота цели ' + formatDeg(pos.elevation) +
+      (off ? ' · не в кадре' : '');
+    elCalibDelta.classList.toggle('ar-view__calib-delta--off', off);
+    elCalibDelta.dataset.arrowDeg = off ? String(Math.round(fh.dirDeg * 10) / 10) : '';
+    if (elCalibDelta.style && elCalibDelta.style.setProperty) {
+      // стрелка — псевдоэлемент ::before, смотрит вправо; поворот CSS — по часовой, угол dirDeg — против часовой
+      elCalibDelta.style.setProperty('--calib-arrow-rot', (off ? -fh.dirDeg : 0).toFixed(1) + 'deg');
+    }
     elCalibDelta.hidden = false;
+  }
+
+  /**
+   * Где точка (az, el) относительно кадра сейчас (5-08): та же проекция, что у меток, — матрица кадра, угол экрана, фокус
+   * по холсту и потоку камеры с лупой. → aimHint ar-render.js ({ inFrame, x, y, dirDeg, offDeg }) или null (холста нет).
+   */
+  function frameHint(az, el) {
+    var R = window.SatContactArRender;
+    if (!R || !R.aimHint || !R.screenMatrixOf || !elCanvas || !elCanvas.getBoundingClientRect) return null;
+    var r = elCanvas.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return null;
+    var f = R.computeFocalPx(r.width, r.height, elVideo ? elVideo.videoWidth : 0, elVideo ? elVideo.videoHeight : 0,
+      currentFovLongDeg()) * currentZoom();
+    if (!(f > 0) || !isFinite(f)) return null;
+    return R.aimHint(az, el, R.screenMatrixOf(orientationMatrix, screenAngleDeg()), f, r.width, r.height);
   }
 
   /* ==========================================================================
@@ -3014,6 +3078,8 @@
     holdCalib = null;
     holdMode = null;
     holdReason = '';
+    calibBody = null;               // 5-08: метка тела калибровки — до новой калибровки её нет
+    updateFocusNote();              // верхняя строка фокуса — только при показе
     resetHoldWarn();
     resetJerk();                    // «↻ Калиб.» снимает защиту от рывков: до новой калибровки она не следит
     updateHoldUi();
@@ -3041,9 +3107,8 @@
     }
     if (elCrosshair) elCrosshair.classList.toggle('visible', state === 'focus');
     updateHud();                    // строка АЗ/ЭЛ — сразу для нового фокуса, по последнему такту
-    document.dispatchEvent(new CustomEvent('satcontact:ar-focus', {
-      detail: { focusedIds: noradId ? [noradId] : [] }
-    }));
+    measureArrowSpace();            // 5-08: верхняя строка фокуса могла появиться или пропасть
+    // 5-08 (Р3.10): событие satcontact:ar-focus убрано — подписчиков у него не было ни в сайте, ни в приборах
   }
 
   function onCanvasClick(evt) {
@@ -3085,11 +3150,13 @@
       if (own.R && own.lastWall && Date.now() - own.lastWall > OWN_MAX_GAP_MS) ownGap(Date.now() - own.lastWall);
       updateDriftHint();            // 5-23: предупреждение — по времени с калибровки
       updateHoldWarn();
+      refreshCalibBody();           // 5-08: метка Солнца или Луны после калибровки по нему
     }
 
     recomputePositions();
     // Строка АЗ/ЭЛ — после пересчёта: в ней положение из этого же такта
     updateHud();
+    measureArrowSpace();            // 5-08: строки HUD появляются и пропадают — место для стрелки заново
   }
 
   /**
@@ -3258,7 +3325,12 @@
           azimuth: landmarkFix.azimuth,
           elevation: landmarkFix.elevation,
           label: 'Ориентир' + (landmarkFix.distance ? ' · ' + formatDistance(landmarkFix.distance) : '')
-        } : null
+        } : null,
+        // 5-08: угол экрана (телефон боком — метки, линии и подсказки в осях экрана), метка тела калибровки, свободное
+        // место вокруг прицела для стрелки
+        screenAngle: screenAngleDeg(),
+        calibBody: calibBody,
+        arrowRects: arrowRects
       });
     }
 
@@ -3347,11 +3419,200 @@
   }
 
   /* ==========================================================================
+     Подсказки (задача 5-08): метка тела калибровки, восход спутника в фокусе, возраст наблюдения McCants, свободное место
+     вокруг прицела для стрелки
+     ========================================================================== */
+  /** Метка тела калибровки: после калибровки по Солнцу или Луне — где это тело сейчас; иначе null. */
+  function refreshCalibBody() {
+    if (lastCalibTarget !== 'sun' && lastCalibTarget !== 'moon') { calibBody = null; return; }
+    var p = targetPosition(lastCalibTarget, getGpsCoords(), new Date());
+    calibBody = p ? { id: lastCalibTarget, azimuth: p.azimuth, elevation: p.elevation } : null;
+  }
+
+  /**
+   * Возраст наблюдения набора McCants, сутки, или null — набор не McCants (уточнение 1 карточки 5-08, решение владельца
+   * 12.12.2026: показывать коротко, только у наборов McCants и только при выборе спутника).
+   * Набор McCants узнаётся по номеру набора 0 в строке 1 (позиции 65–68): у наборов Space-Track там 999 — так во всей
+   * истории data/tle.txt сайта (282 версии, 8945 наборов: номер 0 — только у 26635, 34810, 40614, их набор берётся у
+   * McCants; проверка задачи 5-08). Новый военный спутник из архива McCants получит строку сам — списка номеров в коде нет.
+   * Число — поле номера витка в конце строки 2 (позиции 64–68, без контрольной цифры: McCants пишет туда сутки от
+   * наблюдения на момент эпохи набора) плюс целые сутки от эпохи набора до «сейчас» (эпоха впереди «сейчас» — плюс 0).
+   * Что поле значит именно это — по описанию SatView; у McCants не проверено (docs/plan.md, «Кандидаты»).
+   */
+  function mccantsObsAgeDays(noradId, nowMs) {
+    var T = window.SatContactTle;
+    var cache = T && T.getCache ? T.getCache() : null;
+    var d = cache && noradId != null ? cache.get(String(noradId)) : null;
+    if (!d || !d.line1 || !d.line2 || d.line1.length < 68 || d.line2.length < 68) return null;
+    if (d.line1.substring(64, 68).trim() !== '0') return null;
+    var f = d.line2.substring(63, 68).trim();
+    if (!/^\d+$/.test(f)) return null;
+    var since = d.epochMs != null && isFinite(d.epochMs) ? Math.floor((nowMs - d.epochMs) / 86400000) : 0;
+    return Number(f) + Math.max(0, since);
+  }
+
+  /** Расстояние между двумя местами по шару, км (для «место сдвинулось — искать восход заново»). */
+  function placeDistanceKm(lat1, lon1, lat2, lon2) {
+    var p1 = lat1 * DEG, p2 = lat2 * DEG, dp = (lat2 - lat1) * DEG, dl = (lon2 - lon1) * DEG;
+    var a = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
+    return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a)));
+  }
+
+  function stopRiseSearch() {
+    riseToken++;
+    if (riseTimerId) { clearTimeout(riseTimerId); riseTimerId = null; }
+  }
+
+  /**
+   * Поиск восхода спутника noradId от места coords: первый миг в ближайшие RISE_SEARCH_H часов, когда высота по tle.js
+   * станет ≥ 0 (шаг — RISE_STEP_LEO_S или RISE_STEP_S, затем деление пополам до 1 с). Итог — riseState: status 'rise' и
+   * riseMs, или 'none' (не взойдёт за сутки; geo — спутник около одного оборота в сутки). Первый кусок — сразу, следующие —
+   * таймером по RISE_CHUNK шагов.
+   */
+  function startRiseSearch(noradId, coords) {
+    stopRiseSearch();
+    var token = riseToken;
+    var T = window.SatContactTle;
+    var cache = T && T.getCache ? T.getCache() : null;
+    var tleData = cache ? cache.get(String(noradId)) : null;
+    var t0 = Date.now();
+    riseState = { noradId: noradId, lat: coords.latitude, lon: coords.longitude, geo: !!(T && T.isGeoLike && T.isGeoLike(noradId)),
+      status: 'searching', riseMs: null, startedMs: t0 };
+    if (!tleData) { riseState.status = 'none'; return; }
+    var obs = { latitude: coords.latitude, longitude: coords.longitude, altitude: coords.altitude || 0 };
+    var periodMin = tleData.satrec && tleData.satrec.no > 0 ? (2 * Math.PI) / tleData.satrec.no : 1440;
+    var stepMs = (periodMin <= RISE_LEO_PERIOD_MIN ? RISE_STEP_LEO_S : RISE_STEP_S) * 1000;
+    var end = t0 + RISE_SEARCH_H * 3600000;
+    var elAt = function (ms) {
+      var p = T.computeSatellite(tleData, obs, new Date(ms));
+      return p && isFinite(p.elevation) ? p.elevation : null;
+    };
+    var st = riseState;
+    var prevT = t0, t = t0;
+    var finish = function () {
+      if (token !== riseToken) return;
+      riseTimerId = null;
+      updateFocusNote();
+    };
+    var chunk = function () {
+      if (token !== riseToken || !active) return;
+      for (var k = 0; k < RISE_CHUNK && t < end; k++) {
+        t = Math.min(t + stepMs, end);
+        var el = elAt(t);
+        if (el == null) continue;
+        if (el >= 0) {
+          // восход между prevT (под горизонтом) и t — делением пополам до 1 с
+          var lo = prevT, hi = t;
+          while (hi - lo > 1000) {
+            var mid = (lo + hi) / 2, em = elAt(mid);
+            if (em != null && em >= 0) hi = mid; else lo = mid;
+          }
+          st.status = 'rise';
+          st.riseMs = hi;
+          finish();
+          return;
+        }
+        prevT = t;
+      }
+      if (t >= end) { st.status = 'none'; finish(); return; }
+      riseTimerId = setTimeout(chunk, 0);
+    };
+    chunk();
+  }
+
+  /** Строка восхода: «Восход через 23 мин», «… через 5 ч 12 мин», «Не взойдёт в ближайшие сутки» и др.; '' — нечего сказать. */
+  function riseText(st, nowMs) {
+    if (!st) return '';
+    if (st.status === 'searching') return 'Восход: считаю…';
+    if (st.status === 'rise') {
+      var min = Math.ceil((st.riseMs - nowMs) / 60000);
+      if (min <= 1) return 'Восход меньше чем через минуту';
+      if (min < 60) return 'Восход через ' + min + ' мин';
+      return 'Восход через ' + Math.floor(min / 60) + ' ч ' + (min % 60) + ' мин';
+    }
+    if (st.status === 'none') return st.geo ? 'Геостационарный — отсюда не восходит' : 'Не взойдёт в ближайшие сутки';
+    return '';
+  }
+
+  /**
+   * Верхняя строка фокуса (уточнение 1 карточки 5-08): спутник в фокусе после калибровки — под горизонтом: строка восхода;
+   * набор McCants: «McCants: наблюдение N сут назад». Нечего сказать — строки нет. Поиск восхода запускается здесь же: для
+   * нового спутника в фокусе, если место сдвинулось дальше RISE_MOVE_KM или если найденный восход прошёл, а спутник всё
+   * ещё под горизонтом.
+   */
+  function updateFocusNote() {
+    var nowMs = Date.now();
+    var rise = '', obs = '';
+    var show = active && calibState === 'rendering' && state === 'focus' && !!focusedNoradId;
+    if (show) {
+      var pos = tickPositions[focusedNoradId] || null;
+      var coords = getGpsCoords();
+      if (pos && pos.elevation <= 0 && coords) {
+        var st = riseState;
+        var again = !st || st.noradId !== focusedNoradId ||
+          placeDistanceKm(st.lat, st.lon, coords.latitude, coords.longitude) > RISE_MOVE_KM ||
+          (st.status === 'rise' && nowMs > st.riseMs + 60000);
+        if (again) startRiseSearch(focusedNoradId, coords);
+        rise = riseText(riseState, nowMs);
+      } else if (riseState && (!pos || pos.elevation > 0 || riseState.noradId !== focusedNoradId)) {
+        stopRiseSearch();
+        riseState = null;
+      }
+      var age = mccantsObsAgeDays(focusedNoradId, nowMs);
+      if (age != null) obs = 'McCants: наблюдение ' + age + ' сут назад';
+    } else if (riseState) {
+      stopRiseSearch();
+      riseState = null;
+    }
+    if (elFocusRise) { elFocusRise.textContent = rise; elFocusRise.hidden = !rise; }
+    if (elFocusObs) { elFocusObs.textContent = obs; elFocusObs.hidden = !obs; }
+    if (elFocusNote) elFocusNote.hidden = !(rise || obs);
+  }
+
+  /**
+   * Где поверх холста строки и кнопки — для стрелки из прицела (уточнение 2 карточки 5-08): прямоугольники видимых верхних
+   * кнопок, верхней строки фокуса, строк нижнего HUD и кнопок правой панели в px холста (arrowRects; ar-render подбирает
+   * длину стрелки в её направлении так, чтобы стрелка с подписью угла их не задевала) и расстояние от центра холста до
+   * ближайшего из них (arrowSpacePx, для сведения). Элементы без размера (скрытые) и выше половины холста (такого не бывает —
+   * значит, раскладка неизвестна) не в счёт. Меряется раз в такт (1 с), при смене фокуса и при повороте экрана.
+   */
+  var HINT_SPACE_IDS = ['arBack', 'arShowAll', 'arFocusNote', 'arGpsStatusRow', 'arHoldRow', 'arJerkWarn', 'arHoldWarn',
+    'arDriftRow', 'arTelemetryRow', 'arRecalibBtn', 'arZoomBtn', 'arSoundToggle'];
+  function measureArrowSpace() {
+    arrowSpacePx = null;
+    arrowRects = [];
+    if (!elCanvas || !elCanvas.getBoundingClientRect) return;
+    var cr = elCanvas.getBoundingClientRect();
+    if (!(cr.width > 0 && cr.height > 0)) return;
+    var cx = cr.left + cr.width / 2, cy = cr.top + cr.height / 2;
+    var best = null;
+    HINT_SPACE_IDS.forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el || el.hidden || !el.getBoundingClientRect) return;
+      var r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0) || r.height > cr.height / 2) return;
+      arrowRects.push({ l: r.left - cr.left, t: r.top - cr.top, r: r.right - cr.left, b: r.bottom - cr.top });
+      var dx = Math.max(r.left - cx, 0, cx - r.right), dy = Math.max(r.top - cy, 0, cy - r.bottom);
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (best === null || d < best) best = d;
+    });
+    arrowSpacePx = best;
+  }
+
+  /** Телефон повернули (событие поворота экрана): панель калибровки и место для стрелки — сразу, кадр — без ожидания. */
+  function onScreenTurn() {
+    lastRenderTime = 0;
+    updateLiveDelta(true);
+    measureArrowSpace();
+  }
+
+  /* ==========================================================================
      HUD (satellite telemetry only)
      ========================================================================== */
   function updateHud() {
     var showTel = (state === 'focus' && focusedNoradId);
     if (elTelemetryRow) elTelemetryRow.hidden = !showTel;
+    updateFocusNote();              // 5-08: восход под горизонтом и возраст наблюдения McCants — строкой сверху
     if (!showTel) return;
 
     // Положение спутника в фокусе из последнего такта — и под горизонтом: тогда строка ЭЛ так и пишет
@@ -3474,6 +3735,10 @@
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.addEventListener('click', onLandmarkSteerClick);
     if (elArGpsNetBtn) elArGpsNetBtn.addEventListener('click', onArNetworkBtnClick);
     magnifierButtons.forEach(function (btn) { btn.addEventListener('click', onMagnifierClick); });
+    // 5-08: поворот экрана — кадр, панель калибровки и место для стрелки сразу (угол читается и в каждом кадре)
+    var so = window.screen && window.screen.orientation;
+    if (so && so.addEventListener) so.addEventListener('change', onScreenTurn);
+    window.addEventListener('orientationchange', onScreenTurn);
   }
 
   function onLandmarkEditClick() { openPicker('pick'); }
@@ -3494,6 +3759,9 @@
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.removeEventListener('click', onLandmarkSteerClick);
     if (elArGpsNetBtn) elArGpsNetBtn.removeEventListener('click', onArNetworkBtnClick);
     magnifierButtons.forEach(function (btn) { btn.removeEventListener('click', onMagnifierClick); });
+    var so = window.screen && window.screen.orientation;
+    if (so && so.removeEventListener) so.removeEventListener('change', onScreenTurn);
+    window.removeEventListener('orientationchange', onScreenTurn);
   }
 
   /* ==========================================================================
@@ -3546,6 +3814,9 @@
     elArGpsAge = document.getElementById('arGpsAge');
     elArGpsNetBtn = document.getElementById('arGpsNetBtn');
     elViewZoomBtn = document.getElementById('arZoomBtn');
+    elFocusNote = document.getElementById('arFocusNote');
+    elFocusRise = document.getElementById('arFocusRise');
+    elFocusObs = document.getElementById('arFocusObs');
     magnifierButtons = [document.getElementById('arCalibZoomBtn'), elViewZoomBtn].filter(Boolean);
   }
 
@@ -3616,6 +3887,13 @@
     if (elCrosshair) elCrosshair.classList.remove('visible');   // прицел фокуса появится с фокусом после калибровки
     // Метка ориентира — только после калибровки по нему в этом входе; сам ориентир (выбор на карте) остаётся
     landmarkFix = null;
+    // 5-08: метка тела калибровки, поиск восхода и место для стрелки прошлого входа не остаются
+    calibBody = null;
+    stopRiseSearch();
+    riseState = null;
+    arrowSpacePx = null;
+    arrowRects = [];
+    updateFocusNote();
     lastLiveDeltaAt = 0;
     if (elCalibDelta) elCalibDelta.hidden = true;
     if (elCalibLandmarkRow) elCalibLandmarkRow.hidden = true;
@@ -3714,6 +3992,9 @@
     calibState = 'calibrating';
     selectedCalibTarget = null;
     landmarkFix = null;
+    calibBody = null;
+    stopRiseSearch();
+    riseState = null;
     holdCalib = null;
     holdMode = null;
     holdReason = '';
@@ -3725,6 +4006,7 @@
     resetJerk();
     updateHoldUi();
     updateCalibCrosshair();
+    updateFocusNote();
     if (elCalibDelta) elCalibDelta.hidden = true;
     if (elCalibLandmarkRow) elCalibLandmarkRow.hidden = true;
     sensorReady = false;
@@ -3800,6 +4082,27 @@
     // только для чтения: выбранный ориентир (копия) и где после калибровки по нему рисуется его метка
     getLandmark: function () { return landmark ? JSON.parse(JSON.stringify(landmark)) : null; },
     getLandmarkFix: function () { return landmarkFix ? Object.assign({}, landmarkFix) : null; },
+    // только для чтения (задача 5-08): подсказки — screenAngle (угол экрана, градусы 0…360, как его берёт AR), calibBody
+    // (метка тела калибровки: { id, azimuth, elevation } или null), rise (поиск восхода спутника в фокусе: { noradId,
+    // status: 'searching' | 'rise' | 'none', riseMs, geo } или null), note — верхняя строка фокуса ({ shown, rise, obs } —
+    // тексты строк), mccantsDays — возраст наблюдения McCants у спутника в фокусе (сутки) или null, arrowRects — строки и
+    // кнопки поверх холста, что стрелка из прицела обходит ([{ l, t, r, b }], px холста), arrowSpacePx —
+    // свободное место вокруг прицела для стрелки (px) или null
+    getHints: function () {
+      return {
+        screenAngle: screenAngleDeg(),
+        calibBody: calibBody ? Object.assign({}, calibBody) : null,
+        rise: riseState ? { noradId: riseState.noradId, status: riseState.status, riseMs: riseState.riseMs, geo: riseState.geo } : null,
+        note: {
+          shown: !!(elFocusNote && !elFocusNote.hidden),
+          rise: elFocusRise && !elFocusRise.hidden ? elFocusRise.textContent : '',
+          obs: elFocusObs && !elFocusObs.hidden ? elFocusObs.textContent : ''
+        },
+        mccantsDays: focusedNoradId ? mccantsObsAgeDays(focusedNoradId, Date.now()) : null,
+        arrowRects: arrowRects.map(function (q) { return Object.assign({}, q); }),
+        arrowSpacePx: arrowSpacePx
+      };
+    },
     // только для чтения: модель камеры — угол обзора по длинной стороне кадра (сохранённый для камеры или обычный) и
     // откуда он (fovSource), размер кадра потока; какая камера открыта и почему (choice); лупа (zoom)
     getCamera: function () {

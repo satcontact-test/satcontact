@@ -1380,6 +1380,37 @@ body {
   border-color: var(--accent);
 }
 
+/* ---------- Верхняя строка фокуса (5-08): восход спутника под горизонтом, возраст наблюдения McCants ----------
+   Под верхней панелью, по середине; по бокам — место для кнопок правой панели (в низком окне они стоят под верхней
+   панелью, справа, 58 px от края). */
+.ar-view__focus-note {
+  position: absolute;
+  top: calc(52px + var(--safe-top));
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 150px);
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 10px;
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  line-height: 1.25;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.95);
+  background: rgba(0, 0, 0, 0.45);
+  border-radius: var(--radius-sm);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+  pointer-events: none;
+}
+
+.ar-view__focus-note[hidden],
+.ar-view__focus-note-line[hidden] {
+  display: none !important;
+}
+
 /* ---------- Перекрестие (только в режиме слежения) ---------- */
 .ar-view__crosshair {
   position: absolute;
@@ -1680,6 +1711,22 @@ body {
 
 .ar-view__calib-delta[hidden] {
   display: none !important;
+}
+
+/* 5-08: цель калибровки не в кадре — перед строкой разности стрелка, куда повернуть телефон (ar.js, updateLiveDelta:
+   поворот — переменная --calib-arrow-rot; треугольник смотрит вправо). Псевдоэлемент не входит в текст строки. */
+.ar-view__calib-delta--off::before {
+  content: '';
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin-right: 8px;
+  vertical-align: middle;
+  border-left: 14px solid #ff3b30;
+  border-top: 7px solid transparent;
+  border-bottom: 7px solid transparent;
+  transform: rotate(var(--calib-arrow-rot, 0deg));
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.9));
 }
 
 /* --- Кнопки целей калибровки (один ряд; переносится, если кнопок станет больше) --- */
