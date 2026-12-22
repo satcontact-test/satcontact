@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#1c242d">
+  <meta name="robots" content="noindex">
+  <title>SatContact — помощник «Камера SatContact»</title>
+  <!-- Страница о приложении-помощнике для Android (задача 5-15). На неё ведёт кнопка «Помощник» карточки угла в AR, если
+       помощник на телефоне не установлен (S.browser_fallback_url ссылки запуска). Отдельная страница без скриптов: в кеш
+       сайта (sw.js, PRECACHE_URLS) не входит; самого файла приложения на сайте нет. -->
+  <style>
+    :root {
+      --bg: #1c242d; --card: #212d3b; --line: #2c3a4b; --text: #ffffff; --dim: #8a9ba8; --accent: #5288c1;
+    }
+    * { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; }
+    body {
+      margin: 0 auto; padding: 12px 12px 40px; max-width: 720px; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; font-size: 16px; line-height: 1.45;
+    }
+    h1 { font-size: 22px; margin: 4px 0 2px; }
+    h2 { font-size: 18px; margin: 0 0 8px; }
+    p { margin: 6px 0; }
+    ul, ol { margin: 6px 0; padding-left: 22px; }
+    li { margin: 4px 0; }
+    .sub { color: var(--dim); font-size: 14px; }
+    section { background: var(--card); border-radius: 10px; padding: 12px; margin: 12px 0; }
+    a { color: #8fbcea; }
+    .back {
+      display: inline-block; margin-top: 8px; padding: 10px 14px; border-radius: 10px; background: var(--accent);
+      color: var(--text); text-decoration: none;
+    }
+  </style>
+</head>
+<body>
+  <h1>Помощник «Камера SatContact»</h1>
+  <p class="sub">Приложение для Android. На iPhone и на компьютере оно не нужно и не работает.</p>
+
+  <section>
+    <h2>Что это</h2>
+    <p>Маленькое приложение для телефона с Android. Оно узнаёт настоящий угол обзора камеры телефона и передаёт его
+      сайту SatContact.</p>
+  </section>
+
+  <section>
+    <h2>Зачем</h2>
+    <p>В режиме AR («НАВЕСТИСЬ») SatContact рисует метки спутников, линии и горизонт поверх картинки камеры. Чтобы они
+      ложились на свои места, сайту нужен угол обзора камеры. Браузер его не сообщает, поэтому сайт берёт средний —
+      67,5°.</p>
+    <p>У многих телефонов угол другой, например около 62°. Тогда при наклоне телефона вверх или вниз метки и линия
+      горизонта уходят на 1–2 градуса. Помощник измеряет угол этой камеры, и AR рисует по нему.</p>
+  </section>
+
+  <section>
+    <h2>Что он делает</h2>
+    <ol>
+      <li>Читает заводские данные камер телефона.</li>
+      <li>По кнопке «Снять контрольные кадры» снимает несколько кадров в тех же настройках, что и браузер Chrome, и
+        сравнивает их с полным кадром камеры. Телефон в это время должен лежать неподвижно камерой на улицу или в окно,
+        1–2 минуты.</li>
+      <li>По кнопке «Передать в SatContact» открывает SatContact и отдаёт ему результат.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Что передаётся</h2>
+    <ul>
+      <li>Только данные камер (номера камер, размер и частота контрольного кадра, углы) и модель телефона.</li>
+      <li>Не передаются: место, время, снимки, имя и любые сведения о человеке.</li>
+      <li>Данные уходят не в интернет, а прямо в SatContact на этом же телефоне — в адресе страницы после знака «#».
+        Эта часть адреса на сервер не отправляется.</li>
+      <li>Интернета у помощника нет. Разрешение у него одно — «Камера», для контрольных кадров. Сами кадры не
+        сохраняются и не передаются.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Что будет в SatContact</h2>
+    <p>В AR наверху есть кнопка «Угол»: она показывает, какой угол камеры действует. После передачи там будет угол от
+      помощника со знаком «✓». Нажмите на кнопку, чтобы увидеть подробности или сбросить угол этой камеры.</p>
+    <p>Передать данные достаточно один раз. Снова помощник понадобится на новом телефоне, после очистки данных сайта или
+      в другом браузере.</p>
+  </section>
+
+  <section>
+    <h2>Где взять</h2>
+    <p>Файла приложения на этом сайте нет. Его даёт владелец SatContact.</p>
+    <p>Если вы попали сюда, нажав «Помощник» в AR, значит, на этом телефоне он ещё не установлен.</p>
+    <a class="back" href="./">Вернуться в SatContact</a>
+  </section>
+</body>
+</html>

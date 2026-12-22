@@ -37,6 +37,43 @@
   // увеличение картинки на экране вокруг центра.
   const MAGNIFIER_STEPS = [1, 2, 4];
   const CAMERA_ZOOM_MAX = 2;
+  // Данные помощника «Камера SatContact» (задача 5-15; договор — android-helper/FORMAT.md, версия 1): помощник для Android
+  // открывает сайт адресом с «#satcam=v1.<данные>.<CRC-32>»; по ним считается настоящий угол обзора камеры (раздел «Данные
+  // помощника» ниже).
+  const SATCAM_KEY = 'satcam';
+  const SATCAM_VERSION = 1;
+  const SATCAM_MAX_URL = 8000;                        // предел длины адреса с данными (FORMAT.md §2)
+  const SATCAM_MIN_SCORE = 0.6;                       // с такой меры сходства картинок угол по картинке берётся (§4.6)
+  const SATCAM_RATIO_TOL = 0.01;                      // «то же отношение сторон» потока и контрольного кадра — до 1 % (§4.3)
+  const SATCAM_STORE_KEY = 'satcontact_ar_satcam';    // localStorage: принятые данные; постоянный ключ без версии сайта
+  const SATCAM_STORE_FORMAT = 1;                      // версия формата записи (не сайта и не передачи)
+  const SATCAM_EVENTS_MAX = 20;                       // столько последних событий приёма хранится для журнала
+  const SATCAM_MAX_CAMS = 16;                         // пределы чужого ввода: камер, вариантов угла у камеры, знаков в строке
+  const SATCAM_MAX_VARIANTS = 24;
+  const SATCAM_TEXT_MAX = 40;
+  const SATCAM_NOTICE_MS = 15000;                     // полоса «данные приняты / не приняты» вне AR гаснет сама
+  const SATCAM_FACING = { b: 'back', f: 'front', e: 'external' };
+  const SATCAM_LABEL_RE = /^camera (\d+), facing (back|front|external)(, infrared)?$/;   // метка камеры Chrome 158
+  const SATCAM_BY_WORDS = { img: 'по сравнению картинок', cr: 'по ответу камеры', vs0: 'по ответу камеры, картинкой не проверен' };
+  // Ссылка на помощника — только на Android и только со страниц этих двух сайтов: другой адрес возврата помощник не примет
+  // (android-helper, ReturnOrigin.kt). Помощника на телефоне нет — Chrome откроет страницу сайта о нём.
+  const SATCAM_ORIGINS = ['https://astropapa-prog.github.io', 'https://satcontact-test.github.io'];
+  const SATCAM_PACKAGE = 'io.github.astropapa_prog.satcam';
+  const SATCAM_HELPER_PAGE = '/satcontact/camera-helper.html';
+  // Карточка угла камеры (layoutFovCard), px холста: её верх без верхней строки фокуса, зазор до соседей, отступ от краёв,
+  // зона прицела вокруг центра и черта прицела ориентира над центром, наименьшая ширина, сколько строк текста видно сразу;
+  // окно не выше FOV_CARD_LOW_PX — телефон боком (как @media (max-height: 520px)). Ниже карточки: в высоком окне — кнопки
+  // правой панели, в низком — панель калибровки и строки HUD.
+  const FOV_CARD_TOP_PX = 52;
+  const FOV_CARD_GAP_PX = 6;
+  const FOV_CARD_SIDE_PX = 12;
+  const FOV_CARD_AIM_PX = 52;
+  const FOV_CARD_BAR_PX = 108;
+  const FOV_CARD_MIN_W_PX = 140;
+  const FOV_CARD_LINES = 2;
+  const FOV_CARD_LOW_PX = 520;
+  const FOV_CARD_RIGHT_IDS = ['arRecalibBtn', 'arZoomBtn', 'arSoundToggle'];
+  const FOV_CARD_BELOW_IDS = ['arCalibPanel', 'arGpsStatusRow', 'arHoldRow', 'arJerkWarn', 'arHoldWarn', 'arDriftRow', 'arTelemetryRow'];
   const CELESTIAL_ELEVATION_THRESHOLD = 1;
   const CELESTIAL_AVAILABILITY_INTERVAL_MS = 10000;
   const ABSOLUTE_FEED_WAIT_MS = 3000;   // сколько ждать углов от ленты с компасом, прежде чем взять обычную
@@ -247,6 +284,11 @@
   let magnifier = 1;                // ступень лупы
   // Зум камеры: есть ли он, исходное значение (вид «1×»), предел, последнее запрошенное; screen — увеличение на экране
   let zoomState = { supported: false, base: 1, max: 1, requested: 1, screen: 1 };
+  // Данные помощника «Камера SatContact» (5-15): состояние приёма на этой странице (satcamState) и разметка угла камеры —
+  // кнопка в верхней полосе, карточка угла
+  let satcam = null;
+  let elFovBtn, elFovCard, elFovCardBody, elFovCardText, elFovCardNote, elFovCardActions, elFovConfirm, elFovConfirmText;
+  let elFovResetBtn, elFovResetYes, elFovResetNo, elFovCloseBtn;
 
   /* ====== Сенсоры ====== */
   // feed — какая лента ориентации рисует картинку: 'absolute' (с компасом), 'relative' (обычная, без компаса), 'own'
@@ -897,6 +939,7 @@
       base: base, max: cap.zoom && cap.zoom.max > 0 ? cap.zoom.max : base, requested: base, screen: 1
     };
     setMagnifier(1);
+    satcamCameraReady();            // 5-15: кнопка угла; данные помощника ждали камеру — применить
   }
 
   function stopCamera() {
@@ -1408,6 +1451,802 @@
     if (!st) return null;
     return { format: FOV_STORE_FORMAT, local: st.local.status, idb: st.idb.status, cameras: Object.keys(st.doc.cameras),
       restored: st.restored.slice(), problems: st.problems.slice() };
+  }
+
+  /* ==========================================================================
+     Данные помощника «Камера SatContact» (задача 5-15; договор передачи — android-helper/FORMAT.md, версия 1).
+     Помощник для Android открывает сайт адресом <origin>/satcontact/#satcam=v1.<base64url JSON>.<CRC-32>: в JSON — камеры
+     телефона (тангенсы половин углов той области матрицы, из которой поток берёт кадр) и модель телефона. Здесь:
+     - чтение адреса при загрузке страницы и по hashchange; прочитанный #satcam=… сразу стирается из адреса
+       (history.replaceState), путь и «?…» остаются;
+     - разбор и отказы (FORMAT.md §2, §6, §7). Данные из адреса — чужой ввод: дальше идут только известные поля
+       (satcamNormalize), строки — урезанные и без управляющих знаков, на экран — только текстом (textContent);
+     - хранение принятых данных: одна копия, localStorage SATCAM_STORE_KEY — постоянный ключ без версии сайта (сам угол
+       хранится в двух копиях, раздел «Угол обзора камеры»; потерянные данные человек пришлёт из помощника заново);
+     - применение — когда камера AR открыта и кадр есть: сверка списка камер и модели телефона (§5), вариант под поток
+       (§4.3: размер, затем отношение сторон; частота — ближайшая, без перехода к соседнему варианту), что брать (§4.6:
+       картинка с q ≥ SATCAM_MIN_SCORE; иначе cr:1; иначе vs:0 с пометкой «картинкой не проверен»), угол →
+       setCameraFov(ключ, угол, 'android', …). Свежий приём перекрывает прежний угол этой камеры от любого источника;
+       к одной камере данные одного приёма применяются один раз; после сброса угла — не применяются, пока не придут заново;
+     - показ: кнопка угла в верхней полосе AR, карточка угла (полные слова, причина отказа, сброс с подтверждением,
+       ссылка на помощника — только на Android и только на двух сайтах SatContact), полоса «данные приняты / не приняты»
+       вне AR;
+     - события приёма (последние SATCAM_EVENTS_MAX, без времени) — для журнала: SatContactAr.getHelper().
+     ========================================================================== */
+  function satcamFail(code, reason) {
+    return { ok: false, code: code, reason: reason };
+  }
+
+  /** Строка из чужих данных — только текстом: без управляющих и невидимых знаков, не длиннее max. */
+  function satcamText(v, max) {
+    if (typeof v !== 'string') return '';
+    var lim = max || SATCAM_TEXT_MAX, out = '';
+    for (var i = 0; i < v.length && out.length < lim; i++) {
+      var ch = v.charCodeAt(i);
+      var hidden = ch < 32 || (ch >= 127 && ch <= 159) || (ch >= 0x200B && ch <= 0x200F) || (ch >= 0x202A && ch <= 0x202E) ||
+        (ch >= 0x2060 && ch <= 0x206F) || ch === 0xFEFF;
+      if (!hidden) out += v.charAt(i);
+    }
+    return out.trim();
+  }
+
+  function satcamNum(v) {
+    return typeof v === 'number' && isFinite(v) ? v : null;
+  }
+
+  function satcamFlag(v) {
+    return v === 1 ? 1 : (v === 0 ? 0 : null);
+  }
+
+  /** CRC-32 байтов (как zlib.crc32 и java.util.zip.CRC32): 8 знаков hex, нижний регистр. */
+  function satcamCrc32(bytes) {
+    var c, crc = 0xFFFFFFFF;
+    for (var i = 0; i < bytes.length; i++) {
+      c = (crc ^ bytes[i]) & 0xFF;
+      for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      crc = (crc >>> 8) ^ c;
+    }
+    return ((crc ^ 0xFFFFFFFF) >>> 0).toString(16).padStart(8, '0');
+  }
+
+  /**
+   * Разбор строки передачи (FORMAT.md §2, §7): '#satcam=v1.<P>.<C>' или без «#».
+   * → { ok: true, json — текст JSON, как его прислал помощник, data — объект } | { ok: false, code, reason — словами }.
+   */
+  function satcamDecode(hash) {
+    var s = typeof hash === 'string' ? hash : '';
+    if (s.charAt(0) === '#') s = s.slice(1);
+    if (s.indexOf(SATCAM_KEY + '=') !== 0) return satcamFail('not-satcam', 'это не данные помощника');
+    if (s.length > SATCAM_MAX_URL) return satcamFail('too-long', 'строка данных длиннее ' + SATCAM_MAX_URL + ' знаков');
+    var ver = /^satcam=([^.]*)/.exec(s)[1];
+    if (ver !== 'v' + SATCAM_VERSION) {
+      // номер версии называется, только если это номер: начало присланной строки в слова отказа (и в журнал) не идёт
+      return satcamFail('version', /^v[0-9]{1,4}$/.test(ver)
+        ? 'версия передачи «' + ver + '» этому сайту незнакома — нужна v' + SATCAM_VERSION
+        : 'строка данных не по образцу «satcam=v' + SATCAM_VERSION + '.…»');
+    }
+    var m = /^satcam=v1\.([A-Za-z0-9_-]+)\.([0-9a-f]{8})$/.exec(s);
+    if (!m) return satcamFail('base64', 'строка данных испорчена (base64url)');
+    if (typeof window.atob !== 'function' || typeof window.TextDecoder !== 'function') {
+      return satcamFail('browser', 'этот браузер не умеет читать такие данные');
+    }
+    var b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+    if (b64.length % 4 === 1) return satcamFail('base64', 'строка данных испорчена (base64url)');
+    while (b64.length % 4) b64 += '=';
+    var bin;
+    try { bin = window.atob(b64); } catch (e) { return satcamFail('base64', 'строка данных испорчена (base64url)'); }
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (satcamCrc32(bytes) !== m[2]) return satcamFail('crc', 'контрольная сумма не сходится — данные повреждены в пути');
+    var json, data;
+    try { json = new window.TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (e) { return satcamFail('utf8', 'текст данных испорчен (UTF-8)'); }
+    try { data = JSON.parse(json); } catch (e) { return satcamFail('json', 'данные — не JSON'); }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return satcamFail('json', 'данные — не объект JSON');
+    if (data.v !== SATCAM_VERSION) {
+      return satcamFail('data-version', typeof data.v === 'number'
+        ? 'версия данных ' + satcamText(String(data.v), 12) + ' этому сайту незнакома — нужна ' + SATCAM_VERSION
+        : 'версия данных не названа числом');
+    }
+    return { ok: true, json: json, data: data };
+  }
+
+  /** Вариант угла из чужих данных → только известные поля; число не число — null; незнакомый вид варианта — нет варианта. */
+  function satcamVariant(v) {
+    if (!v || typeof v !== 'object') return null;
+    if (v.src !== 'frame' && v.src !== 'calib' && v.src !== 'passport') return null;
+    var o = { src: v.src, tw: satcamNum(v.tw), th: satcamNum(v.th) };
+    if (v.fo === 'c' || v.fo === 'l') o.fo = v.fo;
+    if (v.src === 'frame') {
+      o.w = satcamNum(v.w);
+      o.h = satcamNum(v.h);
+      o.fps = satcamNum(v.fps);
+      o.buf = v.buf === 'p' || v.buf === 'h' ? v.buf : null;
+      o.vs = satcamFlag(v.vs);
+      o.cr = satcamFlag(v.cr);
+      if (v.img && typeof v.img === 'object') o.img = { tw: satcamNum(v.img.tw), th: satcamNum(v.img.th), q: satcamNum(v.img.q) };
+    }
+    return o;
+  }
+
+  /**
+   * Данные помощника (разобранный JSON версии 1 или запись хранилища) → только известные поля в известных пределах:
+   * { app, dev: { mk, md, sdk }, perm, cams: [{ n, f, ir, cv, ph?, z2?, fov?: [вариант] }] }. Незнакомые ключи пропадают.
+   * → { ok: true, data } | { ok: false, code: 'shape', reason }.
+   */
+  function satcamNormalize(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return satcamFail('shape', 'данные — не объект JSON');
+    var list = data.cams;
+    if (!Array.isArray(list) || !list.length) return satcamFail('shape', 'в данных нет списка камер');
+    if (list.length > SATCAM_MAX_CAMS) return satcamFail('shape', 'в данных больше ' + SATCAM_MAX_CAMS + ' камер');
+    var cams = [], seen = {};
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      var good = !!c && typeof c === 'object' && typeof c.n === 'number' && c.n >= 0 && c.n <= 999 && Math.floor(c.n) === c.n &&
+        !seen[c.n] && Object.prototype.hasOwnProperty.call(SATCAM_FACING, c.f) && satcamFlag(c.ir) !== null && satcamFlag(c.cv) !== null;
+      if (!good) return satcamFail('shape', 'камера № ' + (i + 1) + ' в данных описана неверно');
+      seen[c.n] = true;
+      var cam = { n: c.n, f: c.f, ir: c.ir, cv: c.cv };
+      var ph = satcamText(c.ph, 16), z2 = satcamText(c.z2, 16);
+      if (ph) cam.ph = ph;
+      if (z2) cam.z2 = z2;
+      if (Array.isArray(c.fov)) cam.fov = c.fov.slice(0, SATCAM_MAX_VARIANTS).map(satcamVariant).filter(Boolean);
+      cams.push(cam);
+    }
+    var dev = data.dev && typeof data.dev === 'object' ? data.dev : {};
+    return { ok: true, data: { app: satcamText(data.app, 20), dev: { mk: satcamText(dev.mk), md: satcamText(dev.md), sdk: satcamNum(dev.sdk) },
+      perm: data.perm === 1 ? 1 : 0, cams: cams } };
+  }
+
+  /** Метка камеры, как её пишет Chrome 158 (VideoCaptureCamera2.getName): «camera N, facing back[, infrared]». */
+  function satcamLabelOf(cam) {
+    return 'camera ' + cam.n + ', facing ' + SATCAM_FACING[cam.f] + (cam.ir ? ', infrared' : '');
+  }
+
+  function satcamEmptyDoc() {
+    return { format: SATCAM_STORE_FORMAT, receipt: 0, data: null, applied: {}, reset: {}, seq: 0, events: [] };
+  }
+
+  /**
+   * Запись хранилища → документ { format, receipt — номер приёма, data — принятые данные, applied и reset — { ключ камеры:
+   * номер приёма } (к каким камерам данные этого приёма применены и у каких угол после него сброшен), seq, events —
+   * последние события }. Записи нет, она испорчена или незнакомого формата — пустой документ.
+   */
+  function satcamReadDoc() {
+    var doc = satcamEmptyDoc();
+    var o = readJsonStore(SATCAM_STORE_KEY);
+    if (!o || o.format !== SATCAM_STORE_FORMAT) return doc;
+    if (typeof o.receipt === 'number' && isFinite(o.receipt) && o.receipt >= 0) doc.receipt = Math.floor(o.receipt);
+    if (typeof o.seq === 'number' && isFinite(o.seq) && o.seq >= 0) doc.seq = Math.floor(o.seq);
+    var norm = o.data ? satcamNormalize(o.data) : null;
+    if (norm && norm.ok) doc.data = norm.data;
+    ['applied', 'reset'].forEach(function (name) {
+      var map = o[name];
+      if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+      Object.keys(map).forEach(function (k) { if (typeof map[k] === 'number') doc[name][k] = map[k]; });
+    });
+    if (Array.isArray(o.events)) {
+      doc.events = o.events.filter(function (e) { return !!e && typeof e === 'object' && !Array.isArray(e); }).slice(-SATCAM_EVENTS_MAX);
+    }
+    return doc;
+  }
+
+  /**
+   * Состояние приёма на этой странице. reload — перечитать хранилище (его могла сменить другая вкладка или окно
+   * SatContact: хранилище у них общее); не перечитывается, если прошлая запись не удалась — тогда верна память.
+   */
+  function satcamState(reload) {
+    if (!satcam) {
+      satcam = { doc: satcamReadDoc(), unsaved: false, checkedKey: null, busy: false, last: null, message: null,
+        cardOpen: false, confirm: false, noticeTimer: null, noticeBound: false };
+    } else if (reload && !satcam.unsaved) {
+      satcam.doc = satcamReadDoc();
+    }
+    return satcam;
+  }
+
+  function satcamSave() {
+    var st = satcamState();
+    st.unsaved = !writeJsonStore(SATCAM_STORE_KEY, st.doc);
+    return !st.unsaved;
+  }
+
+  /** Событие приёма — для журнала: номер по порядку, без времени; хранятся последние SATCAM_EVENTS_MAX. */
+  function satcamEvent(ev) {
+    var d = satcamState().doc;
+    d.seq += 1;
+    ev.seq = d.seq;
+    d.events.push(ev);
+    if (d.events.length > SATCAM_EVENTS_MAX) d.events.splice(0, d.events.length - SATCAM_EVENTS_MAX);
+    return ev;
+  }
+
+  /**
+   * Адрес страницы: в нём «#satcam=…» — принять данные и сразу стереть их из адреса (путь и «?…» остаются). Зовётся при
+   * загрузке страницы и по hashchange. → true — данные в адресе были.
+   */
+  function satcamReadAddress() {
+    var loc = window.location;
+    if (!loc || typeof loc.hash !== 'string' || loc.hash.indexOf('#' + SATCAM_KEY + '=') !== 0) return false;
+    var hash = loc.hash;
+    var whole = typeof loc.href === 'string' ? loc.href.length : hash.length;
+    var cleared = false;
+    try {
+      if (window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(window.history.state === undefined ? null : window.history.state, '',
+          String(loc.pathname || '/') + String(loc.search || ''));
+        cleared = true;
+      }
+    } catch (e) {
+      console.warn('ar.js: satcam: replaceState error', e);
+    }
+    if (!cleared) {
+      try { loc.hash = ''; } catch (e2) { console.warn('ar.js: satcam: address not cleared', e2); }
+    }
+    satcamReceive(hash, whole);
+    return true;
+  }
+
+  /** Приём строки передачи: разбор, отказ словами или запись данных; AR открыт и камера работает — применить сразу. */
+  function satcamReceive(hash, wholeLength) {
+    var st = satcamState(true);
+    var res = wholeLength > SATCAM_MAX_URL
+      ? satcamFail('too-long', 'адрес с данными длиннее ' + SATCAM_MAX_URL + ' знаков')
+      : satcamDecode(hash);
+    if (res.ok) res = satcamNormalize(res.data);
+    if (!res.ok) {
+      satcamEvent({ kind: 'receive', ok: false, code: res.code, reason: res.reason });
+      satcamSave();
+      satcamTell('Данные помощника не приняты: ' + res.reason + '. Угол камеры не изменён.', true);
+      return res;
+    }
+    var d = st.doc, data = res.data;
+    d.receipt += 1;
+    d.data = data;
+    d.applied = {};
+    d.reset = {};
+    satcamEvent({ kind: 'receive', ok: true, receipt: d.receipt, app: data.app, mk: data.dev.mk, md: data.dev.md, sdk: data.dev.sdk,
+      perm: data.perm, cams: data.cams.map(satcamLabelOf),
+      withFov: data.cams.filter(function (c) { return c.fov && c.fov.length; }).map(function (c) { return c.n; }) });
+    satcamSave();
+    st.checkedKey = null;
+    st.last = null;
+    if (active && cameraStream && fovKey()) {
+      st.message = null;
+      satcamApply(true);
+    } else {
+      satcamTell('Данные помощника «Камера SatContact» приняты' + (data.dev.md ? ' (' + data.dev.md + ', камер: ' + data.cams.length + ')' : '') +
+        (active ? '. Угол камеры применится, когда откроется камера.' : '. Угол камеры применится при входе в AR.'), false);
+    }
+    return { ok: true, receipt: d.receipt };
+  }
+
+  /**
+   * Слова человеку о приёме: в AR с открытой камерой — в карточке угла (она открывается); вне AR — полосой внизу страницы;
+   * AR открыт, а камеры нет (ещё открывается или не открылась) — кнопки угла на экране нет, поэтому полосой поверх AR.
+   */
+  function satcamTell(text, bad) {
+    var st = satcamState();
+    st.message = { text: text, bad: !!bad };
+    if (active && cameraStream && fovKey()) {
+      st.cardOpen = true;
+      st.confirm = false;
+      updateFovUi();
+      measureArrowSpace();
+    } else {
+      showSatcamNotice(text, bad, active);
+    }
+  }
+
+  function showSatcamNotice(text, bad, overAr) {
+    var st = satcamState();
+    var el = document.getElementById('satcamNotice'), tx = document.getElementById('satcamNoticeText');
+    if (!el || !tx) {
+      // разметка ещё не разобрана (скрипт выполнен раньше неё) — показать, когда будет готова
+      if (document.readyState === 'loading' && typeof document.addEventListener === 'function' && !st.noticeWaiting) {
+        st.noticeWaiting = true;
+        document.addEventListener('DOMContentLoaded', function () {
+          if (document.getElementById('satcamNotice')) showSatcamNotice(text, bad, overAr);
+        });
+      }
+      return;
+    }
+    tx.textContent = text;
+    if (el.classList) {
+      el.classList.toggle('satcam-notice--bad', !!bad);
+      el.classList.toggle('satcam-notice--over-ar', !!overAr);
+    }
+    el.hidden = false;
+    var close = document.getElementById('satcamNoticeClose');
+    if (close && !st.noticeBound) {
+      close.addEventListener('click', hideSatcamNotice);
+      st.noticeBound = true;
+    }
+    if (st.noticeTimer) clearTimeout(st.noticeTimer);
+    st.noticeTimer = setTimeout(hideSatcamNotice, SATCAM_NOTICE_MS);
+  }
+
+  function hideSatcamNotice() {
+    var st = satcamState();
+    if (st.noticeTimer) { clearTimeout(st.noticeTimer); st.noticeTimer = null; }
+    var el = document.getElementById('satcamNotice');
+    if (el) el.hidden = true;
+  }
+
+  /** Модель телефона, как её называет браузер (Chrome на Android — navigator.userAgentData), или null — не называет. */
+  function satcamBrowserModel() {
+    var uad = navigator.userAgentData;
+    if (!uad || typeof uad.getHighEntropyValues !== 'function') return Promise.resolve(null);
+    return Promise.resolve().then(function () { return uad.getHighEntropyValues(['model']); }).then(function (v) {
+      return satcamText(v && v.model) || null;
+    }).catch(function () { return null; });
+  }
+
+  /** Тангенс половины угла по длинной стороне потока с отношением сторон r (FORMAT.md §4.4) → угол, градусы. */
+  function satcamFovLong(tw, th, r) {
+    return 2 * Math.atan(r >= tw / th ? tw : th * r) * RAD;
+  }
+
+  /**
+   * Решение по данным помощника для открытой камеры (FORMAT.md §4–6) — чистая функция.
+   * cam: { label — метка дорожки, w, h — кадр потока, frameRate, devices — список enumerateDevices() или null,
+   * model — модель телефона по браузеру или null }.
+   * → { ok: true, fov — угол по длинной стороне потока, by: 'img' | 'cr' | 'vs0', q, match: 'size' | 'ratio', variant, n }
+   *   | { ok: false, code, reason — словами }.
+   */
+  function satcamDecide(data, cam) {
+    var again = 'снимите контрольные кадры в помощнике заново';
+    // §5: модель телефона, если браузер её называет
+    if (cam.model && cam.model !== data.dev.md) {
+      return satcamFail('model', data.dev.md
+        ? 'они сняты на другом телефоне (' + data.dev.md + '), а этот — ' + cam.model
+        : 'в них не названа модель телефона, а этот — ' + cam.model);
+    }
+    // §5: список камер браузера — те же метки, что собраны по данным
+    var inputs = (cam.devices || []).filter(function (d) { return d && d.kind === 'videoinput'; });
+    var labels = inputs.map(function (d) { return typeof d.label === 'string' ? d.label.trim() : ''; });
+    if (!labels.length || labels.every(function (l) { return !l; })) return satcamFail('no-list', 'браузер не показал список камер');
+    var odd = labels.filter(function (l) { return !SATCAM_LABEL_RE.test(l); });
+    if (odd.length) {
+      return satcamFail('labels', 'метки камер в этом браузере другого вида («' + satcamText(odd[0]) + '») — данные помощника к ним не привязать');
+    }
+    var expected = data.cams.filter(function (c) { return c.cv === 1; }).map(satcamLabelOf);
+    var extra = labels.filter(function (l) { return expected.indexOf(l) === -1; });
+    if (extra.length) return satcamFail('cams-extra', 'у телефона есть камера «' + extra[0] + '», которой нет в данных помощника — ' + again);
+    var missing = expected.filter(function (l) { return labels.indexOf(l) === -1; });
+    if (missing.length) return satcamFail('cams-missing', 'браузер не показывает камеру «' + missing[0] + '» из данных помощника — ' + again);
+    // §4.1: открытая камера
+    var m = SATCAM_LABEL_RE.exec(String(cam.label || '').trim());
+    var found = null;
+    if (m) {
+      data.cams.forEach(function (c) {
+        if (c.n === parseInt(m[1], 10) && SATCAM_FACING[c.f] === m[2] && !!c.ir === !!m[3]) found = c;
+      });
+    }
+    if (!found) return satcamFail('no-camera', 'открытой камеры («' + satcamText(String(cam.label || '')) + '») нет в данных помощника');
+    var fov = found.fov || [];
+    if (!fov.length) return satcamFail('no-fov', 'для этой камеры в них нет углов — ' + again);
+    // §4.2–4.3: вариант под поток — размер, затем отношение сторон; частота — ближайшая
+    var L = Math.max(cam.w, cam.h), S = Math.min(cam.w, cam.h), r = L / S;
+    var frames = fov.filter(function (v) { return v.src === 'frame' && v.buf === 'p' && v.w > 0 && v.h > 0; });
+    var match = 'size';
+    var fit = frames.filter(function (v) { return Math.max(v.w, v.h) === L && Math.min(v.w, v.h) === S; });
+    if (!fit.length) {
+      match = 'ratio';
+      fit = frames.filter(function (v) { return Math.abs((Math.max(v.w, v.h) / Math.min(v.w, v.h)) / r - 1) <= SATCAM_RATIO_TOL; });
+    }
+    if (!fit.length) {
+      // §6: только паспорт или калибровка (или кадры не под этот поток) — урезает ли камера кадр, не известно
+      var last = fov[fov.length - 1];
+      var ref = last && last.tw > 0 && last.th > 0 ? satcamFovLong(last.tw, last.th, r) : NaN;
+      var anyFrame = fov.some(function (x) { return x.src === 'frame'; });
+      return satcamFail(anyFrame ? 'no-stream' : 'passport-only',
+        (anyFrame ? 'в них нет контрольного кадра под поток ' + L + '×' + S : 'в них только паспорт камеры, без контрольных кадров') +
+        (isFinite(ref) ? ' (по паспорту ' + formatDeg(ref) + ' — для справки)' : '') +
+        ' — разрешите помощнику «Камера» и ' + again);
+    }
+    var fr = typeof cam.frameRate === 'number' && isFinite(cam.frameRate) ? cam.frameRate : null;
+    var gap = function (v) { return fr === null || typeof v.fps !== 'number' ? Infinity : Math.abs(v.fps - fr); };
+    var v = fit[0];
+    fit.forEach(function (x) { if (gap(x) < gap(v)) v = x; });
+    // §4.6: что брать
+    var src, by;
+    if (v.img && typeof v.img.q === 'number' && v.img.q >= SATCAM_MIN_SCORE && v.img.q <= 1) { src = v.img; by = 'img'; }
+    else if (v.cr === 1) { src = v; by = 'cr'; }
+    else if (v.vs === 0) { src = v; by = 'vs0'; }
+    else {
+      return satcamFail('crop-hidden', 'камера не показала урез кадра, а сравнение картинок не удалось — ' + again + ', телефон должен лежать неподвижно');
+    }
+    if (!(src.tw > 0 && src.th > 0)) return satcamFail('bad-numbers', 'числа угла в них неверны — ' + again);
+    var deg = satcamFovLong(src.tw, src.th, r);
+    if (!(isFinite(deg) && deg >= FOV_MIN_DEG && deg <= FOV_MAX_DEG)) {
+      return satcamFail('range', 'угол по ним ' + (isFinite(deg) ? formatDeg(deg) : 'не число') + ' — вне ' + FOV_MIN_DEG + '…' + FOV_MAX_DEG + '°; ' + again);
+    }
+    return { ok: true, fov: deg, by: by, q: by === 'img' ? v.img.q : null, match: match, n: found.n,
+      variant: { w: v.w, h: v.h, fps: v.fps, buf: v.buf } };
+  }
+
+  /**
+   * Применить данные помощника к открытой камере, если они есть и к ней ещё не применялись (и угол после приёма не
+   * сброшен). tell — сказать итог в карточке угла (данные пришли при открытом AR). Итог — запись угла или отказ словами
+   * (satcam.last), событие для журнала; повтор того же отказа новым событием не пишется и карточку не открывает.
+   */
+  function satcamApply(tell) {
+    var st = satcamState(), d = st.doc, key = fovKey();
+    if (!d.data || !active || !cameraStream || !key) return;
+    st.checkedKey = key;
+    var rc = d.receipt;
+    if (d.applied[key] === rc || d.reset[key] === rc || st.busy) return;
+    var session = arSession, label = cameraLabel(), size = streamSize();
+    var frameRate = trackSettings(videoTrack(cameraStream)).frameRate;
+    st.busy = true;
+    Promise.all([listCameras(), satcamBrowserModel()]).then(function (got) {
+      // пока шёл ответ, из AR вышли, камера сменилась или пришли новые данные — следующий такт начнёт заново
+      if (session !== arSession || !active || fovKey() !== key || st.doc !== d || d.receipt !== rc) return null;
+      var res = satcamDecide(d.data, { label: label, w: size.w, h: size.h, frameRate: frameRate, devices: got[0], model: got[1] });
+      if (!res.ok) return res;
+      var extra = { helper: { receipt: rc, app: d.data.app, md: d.data.dev.md, n: res.n, by: res.by, q: res.q, match: res.match,
+        variant: res.variant } };
+      return setCameraFov(key, res.fov, 'android', extra).then(function (ans) {
+        if (!ans.ok) return satcamFail('store', ans.reason);
+        res.entry = ans.entry;
+        return res;
+      });
+    }).then(function (res) {
+      st.busy = false;
+      if (!res) { st.checkedKey = null; return; }
+      var base = { kind: 'apply', ok: !!res.ok, receipt: rc, key: key, frameRate: typeof frameRate === 'number' ? frameRate : null };
+      if (res.ok) {
+        d.applied[key] = rc;
+        delete d.reset[key];
+        st.last = { ok: true, key: key, receipt: rc };
+        satcamEvent(Object.assign(base, { n: res.n, fov: res.entry.fov, by: res.by, q: res.q, match: res.match, variant: res.variant,
+          note: res.by === 'vs0' ? 'картинкой не проверен' : '' }));
+        satcamSave();
+        if (tell) { st.message = { text: 'Данные помощника приняты.', bad: false }; st.cardOpen = true; st.confirm = false; }
+      } else {
+        var repeat = false;
+        for (var i = d.events.length - 1; i >= 0; i--) {
+          var e = d.events[i];
+          if (e.kind !== 'apply' || e.key !== key) continue;
+          repeat = e.receipt === rc && !e.ok && e.code === res.code;
+          break;
+        }
+        st.last = { ok: false, key: key, receipt: rc, code: res.code, reason: res.reason };
+        if (!repeat) {
+          satcamEvent(Object.assign(base, { code: res.code, reason: res.reason }));
+          satcamSave();
+        }
+        if (tell || !repeat) { st.cardOpen = true; st.confirm = false; }
+      }
+      updateFovUi();
+      measureArrowSpace();
+    }).catch(function (e) {
+      st.busy = false;
+      console.warn('ar.js: satcam: apply error', e);
+    });
+  }
+
+  /** Такт (1 с) и готовность камеры: данные помощника ждут камеру — применить, когда у неё появился ключ; кнопка угла. */
+  function satcamTick() {
+    var st = satcamState(), key = fovKey();
+    if (key && st.doc.data && st.checkedKey !== key) satcamApply(false);
+    updateFovUi();
+  }
+
+  /** Камера AR открылась (или открылась другая): её ключ — заново. */
+  function satcamCameraReady() {
+    satcamState().checkedKey = null;
+    satcamTick();
+  }
+
+  /** Вход в AR: хранилище — заново (его могла сменить другая вкладка), слова прошлого входа и полоса вне AR убраны. */
+  function satcamEnter() {
+    var st = satcamState(true);
+    st.checkedKey = null;
+    st.last = null;
+    st.message = null;
+    st.cardOpen = false;
+    st.confirm = false;
+    hideSatcamNotice();
+    updateFovUi();
+  }
+
+  /** Выход из AR: кнопка и карточка угла убраны. */
+  function satcamLeave() {
+    var st = satcamState();
+    st.cardOpen = false;
+    st.confirm = false;
+    st.message = null;
+    updateFovUi();
+  }
+
+  /**
+   * Адрес ссылки на помощника (FORMAT.md §1) или null: браузер не на Android или страница — не один из двух сайтов
+   * SatContact (другой адрес возврата помощник не примет). Помощника нет — Chrome откроет страницу сайта о нём.
+   */
+  function satcamHelperHref() {
+    var loc = window.location;
+    var origin = loc && typeof loc.origin === 'string' ? loc.origin : '';
+    if (SATCAM_ORIGINS.indexOf(origin) === -1) return null;
+    if (!/Android/i.test(String(navigator.userAgent || ''))) return null;
+    return 'intent://camera#Intent;scheme=satcontact-camera;package=' + SATCAM_PACKAGE +
+      ';S.return=' + encodeURIComponent(origin) +
+      ';S.browser_fallback_url=' + encodeURIComponent(origin + SATCAM_HELPER_PAGE) + ';end';
+  }
+
+  /**
+   * Ссылка на помощника в карточке угла: создаётся, только когда она положена (satcamHelperHref); иначе её нет в
+   * разметке вовсе (на iPhone и ПК — решение владельца 14.12.2026).
+   */
+  function ensureHelperLink() {
+    var href = satcamHelperHref();
+    var a = document.getElementById('arFovHelperLink');
+    if (!href) {
+      if (a && a.parentNode) a.parentNode.removeChild(a);
+      return null;
+    }
+    if (a) return a;
+    if (!elFovCardActions || typeof document.createElement !== 'function' || typeof elFovCardActions.appendChild !== 'function') return null;
+    a = document.createElement('a');
+    a.id = 'arFovHelperLink';
+    a.className = 'ar-view__fov-card-btn';
+    a.href = href;
+    a.textContent = 'Помощник';
+    elFovCardActions.appendChild(a);
+    return a;
+  }
+
+  /** Угол для показа: до сотых, без лишних нулей — «61,75°», «67,5°» (угол хранится до сотых; второе округление исказило бы). */
+  function fovDegText(x) {
+    return String(Math.round(x * 100) / 100).replace('.', ',') + '°';
+  }
+
+  /**
+   * Что сказать об угле камеры: chip — короткая кнопка («Угол 61,75° ✓» — помощник, «Угол ≈67,5°» — по умолчанию,
+   * «Угол 74,2° •» — сохранён раньше из другого источника; « !» — данные помощника к этой камере не применены), text —
+   * полные слова карточки, note — что случилось с данными помощника.
+   */
+  function fovView() {
+    var st = satcamState(), d = st.doc;
+    var key = fovKey(), u = storedFov();
+    var deg = fovDegText(currentFovLongDeg());
+    var source = u ? (u.source || 'user') : 'default';
+    var refusal = st.last && !st.last.ok && st.last.key === key && st.last.receipt === d.receipt ? st.last : null;
+    var wasReset = !!(key && d.data && d.reset[key] === d.receipt);
+    var link = !!satcamHelperHref();
+    var chip, text;
+    if (source === 'android') {
+      var h = u.helper && typeof u.helper === 'object' ? u.helper : {};
+      chip = 'Угол ' + deg + ' ✓';
+      text = 'Угол ' + deg + ' — помощник «Камера SatContact», ' + (SATCAM_BY_WORDS[h.by] || 'по данным камеры') + '.';
+    } else if (source === 'default') {
+      chip = 'Угол ≈' + deg;
+      text = 'Угол ' + deg + ' — по умолчанию: настоящий угол этой камеры не измерен.' +
+        (link && !refusal ? ' Измерит его приложение «Камера SatContact» — кнопка «Помощник».' : '');
+    } else {
+      chip = 'Угол ' + deg + ' •';
+      text = 'Угол ' + deg + ' — сохранён раньше (источник: ' + satcamText(String(source), 16) + ').';
+    }
+    var note = '', bad = false;
+    if (st.message) { note = st.message.text; bad = st.message.bad; }
+    if (refusal) { note = 'Данные помощника не применены: ' + refusal.reason + '.'; bad = true; }
+    else if (!note && wasReset) note = 'Угол этой камеры сброшен. Вернуть угол помощника — «Передать» в нём ещё раз.';
+    return { key: key, source: source, chip: chip + (refusal ? ' !' : ''), warn: !!refusal, text: text, note: note, bad: bad,
+      canReset: !!(key && (u || refusal)), resetText: u ? 'Сбросить угол' : 'Убрать данные',
+      confirmText: u ? 'Сбросить угол?' : 'Убрать данные?', yesText: 'Да' };
+  }
+
+  /** Кнопка угла в верхней полосе и карточка угла — по нынешнему состоянию. Кнопка видна, пока камера AR открыта. */
+  function updateFovUi() {
+    if (!elFovBtn) return;
+    var st = satcamState();
+    var show = !!(active && cameraStream && fovKey());
+    elFovBtn.hidden = !show;
+    if (!show) {
+      if (elFovCard) elFovCard.hidden = true;
+      return;
+    }
+    var v = fovView();
+    if (elFovBtn.textContent !== v.chip) elFovBtn.textContent = v.chip;
+    elFovBtn.classList.toggle('ar-view__fov-btn--helper', v.source === 'android');
+    elFovBtn.classList.toggle('ar-view__fov-btn--warn', v.warn);
+    if (elFovBtn.setAttribute) elFovBtn.setAttribute('aria-expanded', st.cardOpen ? 'true' : 'false');
+    if (!elFovCard) return;
+    elFovCard.hidden = !st.cardOpen;
+    if (!st.cardOpen) return;
+    if (elFovCardText && elFovCardText.textContent !== v.text) elFovCardText.textContent = v.text;
+    if (elFovCardNote) {
+      if (elFovCardNote.textContent !== v.note) elFovCardNote.textContent = v.note;
+      elFovCardNote.hidden = !v.note;
+      elFovCardNote.classList.toggle('ar-view__fov-card-note--bad', !!v.bad);
+    }
+    var confirm = st.confirm && v.canReset;
+    if (elFovCardActions) elFovCardActions.hidden = confirm;
+    if (elFovConfirm) elFovConfirm.hidden = !confirm;
+    if (elFovConfirmText && elFovConfirmText.textContent !== v.confirmText) elFovConfirmText.textContent = v.confirmText;
+    if (elFovResetYes && elFovResetYes.textContent !== v.yesText) elFovResetYes.textContent = v.yesText;
+    if (elFovResetBtn) {
+      if (elFovResetBtn.textContent !== v.resetText) elFovResetBtn.textContent = v.resetText;
+      elFovResetBtn.hidden = !v.canReset;
+    }
+    ensureHelperLink();
+    layoutFovCard();
+  }
+
+  /**
+   * Место карточки угла — в px холста: под верхней полосой. Высокое окно: во всю ширину, не ниже черты прицела ориентира
+   * (она выше зоны прицела) и кнопок правой панели. Низкое окно (телефон боком): левее зоны прицела, не ниже панели
+   * калибровки и строк HUD и не выше половины холста. Наименьшая высота карточки — её кнопки целиком и FOV_CARD_LINES
+   * строки текста (остальной текст прокручивается, style.css: .ar-view__fov-card-body). Верхняя строка фокуса: карточка
+   * встаёт под ней, а если там наименьшая высота не помещается — на её место (открытая карточка строку закрывает).
+   */
+  function layoutFovCard() {
+    if (!elFovCard || elFovCard.hidden || !elFovCard.style || !elCanvas || !elCanvas.getBoundingClientRect) return;
+    var cr = elCanvas.getBoundingClientRect();
+    if (!(cr.width > 0 && cr.height > 0)) return;
+    var W = cr.width, H = cr.height;
+    var box = function (el) {
+      if (!el || el.hidden || !el.getBoundingClientRect) return null;
+      var r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.height <= H / 2 ? r : null;
+    };
+    /** Верх самого верхнего из видимых элементов ids, px холста; нет ни одного — бесконечность. */
+    var topOf = function (ids) {
+      var t = Infinity;
+      ids.forEach(function (id) {
+        var r = box(document.getElementById(id));
+        if (r) t = Math.min(t, r.top - cr.top);
+      });
+      return t;
+    };
+    var top0 = FOV_CARD_TOP_PX;
+    [elBack, elShowAll, elFovBtn].forEach(function (el) {
+      var r = box(el);
+      if (r) top0 = Math.max(top0, r.bottom - cr.top + FOV_CARD_GAP_PX);
+    });
+    var note = box(elFocusNote);
+    var topNote = note ? Math.max(top0, note.bottom - cr.top + FOV_CARD_GAP_PX) : top0;
+    var limit, width;
+    if (H > FOV_CARD_LOW_PX) {
+      limit = Math.min(H / 2 - FOV_CARD_BAR_PX, topOf(FOV_CARD_RIGHT_IDS)) - FOV_CARD_GAP_PX;
+      width = W - 2 * FOV_CARD_SIDE_PX;
+    } else {
+      // не выше половины холста: такой прямоугольник замер места для стрелки (measureArrowSpace) счёл бы неизвестной раскладкой
+      limit = Math.min(topOf(FOV_CARD_BELOW_IDS), top0 + H / 2) - FOV_CARD_GAP_PX;
+      width = W / 2 - FOV_CARD_AIM_PX - FOV_CARD_GAP_PX - FOV_CARD_SIDE_PX;
+    }
+    elFovCard.style.left = FOV_CARD_SIDE_PX + 'px';
+    elFovCard.style.width = Math.max(FOV_CARD_MIN_W_PX, Math.floor(width)) + 'px';
+    var need = fovCardNeed();
+    var top = limit - topNote >= need ? topNote : top0;
+    elFovCard.style.top = Math.round(top) + 'px';
+    elFovCard.style.maxHeight = Math.max(0, Math.floor(limit - top)) + 'px';
+  }
+
+  /**
+   * Наименьшая высота карточки угла при её нынешней ширине, px: поля и рамка, строка кнопок (или вопроса) целиком и
+   * FOV_CARD_LINES строки текста (текст короче — весь текст). Заодно блоку текста ставится эта наименьшая высота: он
+   * сжимается и прокручивается, но не меньше неё. Раскладки нет (размеры не известны) — 0.
+   */
+  function fovCardNeed() {
+    if (!elFovCardBody || typeof window.getComputedStyle !== 'function') return 0;
+    var px = function (v) { var n = parseFloat(v); return isFinite(n) ? n : 0; };
+    var cs = window.getComputedStyle(elFovCard), bs = window.getComputedStyle(elFovCardBody);
+    var line = px(bs.lineHeight) || px(bs.fontSize) * 1.3;
+    var text = Math.min(elFovCardBody.scrollHeight || 0, Math.ceil(FOV_CARD_LINES * line));
+    if (!(text > 0)) return 0;
+    elFovCardBody.style.minHeight = text + 'px';
+    var row = elFovConfirm && !elFovConfirm.hidden ? elFovConfirm : elFovCardActions;
+    var rowH = row && !row.hidden ? row.offsetHeight || 0 : 0;
+    return Math.ceil(px(cs.paddingTop) + px(cs.paddingBottom) + px(cs.borderTopWidth) + px(cs.borderBottomWidth) +
+      (rowH > 0 ? px(cs.rowGap) + rowH : 0) + text);
+  }
+
+  function onFovBtnClick() {
+    var st = satcamState();
+    st.cardOpen = !st.cardOpen;
+    st.confirm = false;
+    if (!st.cardOpen) st.message = null;
+    updateFovUi();
+    measureArrowSpace();
+  }
+
+  function onFovCloseClick() {
+    var st = satcamState();
+    st.cardOpen = false;
+    st.confirm = false;
+    st.message = null;
+    updateFovUi();
+    measureArrowSpace();
+  }
+
+  function onFovResetClick() {
+    satcamState().confirm = true;
+    updateFovUi();
+    measureArrowSpace();            // карточка сменила высоту — место для стрелки заново
+  }
+
+  function onFovResetNoClick() {
+    satcamState().confirm = false;
+    updateFovUi();
+    measureArrowSpace();
+  }
+
+  function onFovResetYesClick() {
+    satcamState().confirm = false;
+    resetCurrentFov();
+  }
+
+  /**
+   * Сброс угла открытой камеры — только по подтверждённому нажатию человека: запись угла стирается (обе копии,
+   * forgetCameraFov), данные помощника к этой камере больше не применяются, пока не придут заново. → Promise.
+   */
+  function resetCurrentFov() {
+    var st = satcamState(), d = st.doc, key = fovKey();
+    if (!key) return Promise.resolve(null);
+    if (d.data) {
+      d.reset[key] = d.receipt;
+      delete d.applied[key];
+    }
+    if (st.last && st.last.key === key) st.last = null;
+    st.message = null;
+    satcamEvent({ kind: 'reset', key: key, receipt: d.receipt });
+    satcamSave();
+    updateFovUi();
+    measureArrowSpace();
+    return forgetCameraFov(key).then(function (ans) {
+      updateFovUi();
+      measureArrowSpace();
+      return ans;
+    });
+  }
+
+  function bindFovUi(on) {
+    var f = on ? 'addEventListener' : 'removeEventListener';
+    if (elFovBtn) elFovBtn[f]('click', onFovBtnClick);
+    if (elFovCloseBtn) elFovCloseBtn[f]('click', onFovCloseClick);
+    if (elFovResetBtn) elFovResetBtn[f]('click', onFovResetClick);
+    if (elFovResetYes) elFovResetYes[f]('click', onFovResetYesClick);
+    if (elFovResetNo) elFovResetNo[f]('click', onFovResetNoClick);
+  }
+
+  /**
+   * Состояние приёма данных помощника — для журнала и приборов (копия): номер приёма, модель и версия помощника, метки
+   * камер по данным, к каким камерам данные применены и у каких сброшены, итог для открытой камеры (last), события
+   * (последние SATCAM_EVENTS_MAX: receive, apply, reset — без времени), что на экране (ui).
+   */
+  function satcamPublic() {
+    var st = satcamState(), d = st.doc, key = fovKey();
+    var byId = function (id) { return document.getElementById(id); };
+    var notice = byId('satcamNotice'), noticeText = byId('satcamNoticeText'), link = byId('arFovHelperLink');
+    // разметка угла — по id: до первого входа в AR она ещё не разобрана (cacheDom)
+    var btn = byId('arFovBtn'), card = byId('arFovInfo'), cardText = byId('arFovInfoText'), cardNote = byId('arFovInfoNote');
+    var resetBtn = byId('arFovResetBtn'), confirmRow = byId('arFovConfirm');
+    return {
+      format: SATCAM_STORE_FORMAT,
+      receipt: d.receipt,
+      has: !!d.data,
+      app: d.data ? d.data.app : null,
+      dev: d.data ? Object.assign({}, d.data.dev) : null,
+      perm: d.data ? d.data.perm : null,
+      cameras: d.data ? d.data.cams.filter(function (c) { return c.cv === 1; }).map(satcamLabelOf) : [],
+      applied: Object.assign({}, d.applied),
+      reset: Object.assign({}, d.reset),
+      key: key,
+      pending: !!(d.data && key && d.applied[key] !== d.receipt && d.reset[key] !== d.receipt),
+      last: st.last ? Object.assign({}, st.last) : null,
+      saved: !st.unsaved,
+      events: cloneJson(d.events),
+      ui: {
+        button: btn ? { shown: !btn.hidden, text: btn.textContent } : null,
+        card: card ? { open: !card.hidden, text: cardText ? cardText.textContent : '',
+          note: cardNote && !cardNote.hidden ? cardNote.textContent : '',
+          reset: !!(resetBtn && !resetBtn.hidden), confirm: !!(confirmRow && !confirmRow.hidden) } : null,
+        link: link ? link.href : null,
+        linkWanted: satcamHelperHref(),
+        notice: notice ? { shown: !notice.hidden, text: noticeText ? noticeText.textContent : '' } : null
+      }
+    };
   }
 
   /* ==========================================================================
@@ -3172,6 +4011,7 @@
     recomputePositions();
     // Строка АЗ/ЭЛ — после пересчёта: в ней положение из этого же такта
     updateHud();
+    satcamTick();                   // 5-15: данные помощника ждут камеру; кнопка и карточка угла — до замера места для стрелки
     measureArrowSpace();            // 5-08: строки HUD появляются и пропадают — место для стрелки заново
   }
 
@@ -3593,8 +4433,9 @@
    * значит, раскладка неизвестна) не в счёт. Меряется раз в такт (1 с), при смене фокуса и при повороте экрана.
    */
   var HINT_SPACE_IDS = ['arBack', 'arShowAll', 'arFocusNote', 'arGpsStatusRow', 'arHoldRow', 'arJerkWarn', 'arHoldWarn',
-    'arDriftRow', 'arTelemetryRow', 'arRecalibBtn', 'arZoomBtn', 'arSoundToggle'];
+    'arDriftRow', 'arTelemetryRow', 'arRecalibBtn', 'arZoomBtn', 'arSoundToggle', 'arFovInfo'];
   function measureArrowSpace() {
+    layoutFovCard();                // 5-15: открытая карточка угла — на своё место до замера (стрелка обходит и её)
     arrowSpacePx = null;
     arrowRects = [];
     if (!elCanvas || !elCanvas.getBoundingClientRect) return;
@@ -3751,6 +4592,7 @@
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.addEventListener('click', onLandmarkSteerClick);
     if (elArGpsNetBtn) elArGpsNetBtn.addEventListener('click', onArNetworkBtnClick);
     magnifierButtons.forEach(function (btn) { btn.addEventListener('click', onMagnifierClick); });
+    bindFovUi(true);                // 5-15: кнопка и карточка угла камеры
     // 5-08: поворот экрана — кадр, панель калибровки и место для стрелки сразу (угол читается и в каждом кадре)
     var so = window.screen && window.screen.orientation;
     if (so && so.addEventListener) so.addEventListener('change', onScreenTurn);
@@ -3775,6 +4617,7 @@
     if (elCalibLandmarkSteer) elCalibLandmarkSteer.removeEventListener('click', onLandmarkSteerClick);
     if (elArGpsNetBtn) elArGpsNetBtn.removeEventListener('click', onArNetworkBtnClick);
     magnifierButtons.forEach(function (btn) { btn.removeEventListener('click', onMagnifierClick); });
+    bindFovUi(false);
     var so = window.screen && window.screen.orientation;
     if (so && so.removeEventListener) so.removeEventListener('change', onScreenTurn);
     window.removeEventListener('orientationchange', onScreenTurn);
@@ -3834,6 +4677,19 @@
     elFocusRise = document.getElementById('arFocusRise');
     elFocusObs = document.getElementById('arFocusObs');
     magnifierButtons = [document.getElementById('arCalibZoomBtn'), elViewZoomBtn].filter(Boolean);
+    // 5-15: угол камеры — кнопка в верхней полосе и карточка
+    elFovBtn = document.getElementById('arFovBtn');
+    elFovCard = document.getElementById('arFovInfo');
+    elFovCardBody = document.getElementById('arFovInfoBody');
+    elFovCardText = document.getElementById('arFovInfoText');
+    elFovCardNote = document.getElementById('arFovInfoNote');
+    elFovCardActions = document.getElementById('arFovInfoActions');
+    elFovConfirm = document.getElementById('arFovConfirm');
+    elFovConfirmText = document.getElementById('arFovConfirmText');
+    elFovResetBtn = document.getElementById('arFovResetBtn');
+    elFovResetYes = document.getElementById('arFovResetYes');
+    elFovResetNo = document.getElementById('arFovResetNo');
+    elFovCloseBtn = document.getElementById('arFovCloseBtn');
   }
 
   function startRendering() {
@@ -3916,6 +4772,7 @@
     // лупа прошлого входа не остаётся; углы камер читаются заново — обе копии (недостающая восстанавливается)
     loadFovStore();
     cameraInfo = null;
+    satcamEnter();                  // 5-15: данные помощника — из хранилища заново; слова прошлого входа убраны
     zoomState = { supported: false, base: 1, max: 1, requested: 1, screen: 1 };
     setMagnifier(1);
 
@@ -3990,6 +4847,7 @@
     releaseWakeLock();
     destroyAudio();
     unbindUi();
+    satcamLeave();                  // 5-15: кнопка и карточка угла убраны
 
     if (window.SatContactGps) {
       window.SatContactGps.enterCooldown();
@@ -4145,7 +5003,13 @@
           cameraRequested: zoomState.base > 0 ? zoomState.requested / zoomState.base : 1,
           cameraZoomSupported: zoomState.supported, cameraZoomMax: zoomState.max, cameraZoomLimit: CAMERA_ZOOM_MAX }
       };
-    }
+    },
+    // только для чтения (задача 5-15): данные помощника «Камера SatContact» — receipt (номер приёма), has, app, dev (модель
+    // телефона), perm, cameras (метки камер по данным), applied и reset ({ ключ камеры: номер приёма }), key (ключ открытой
+    // камеры), pending (данные ждут применения к ней), last — итог для открытой камеры ({ ok, key, receipt, code, reason }),
+    // events — последние события приёма (receive, apply, reset; без времени), ui — что на экране: кнопка и карточка угла,
+    // ссылка на помощника (link — адрес ссылки в разметке или null; linkWanted — какой она должна быть), полоса вне AR
+    getHelper: function () { return satcamPublic(); }
   };
 
   /**
@@ -4169,6 +5033,11 @@
    * Угол применяется в AR, только если ключ открытой камеры равен ключу записи: Chrome дал другую камеру или другой
    * размер потока — угол обычный (DEFAULT_FOV_LONG_DEG). Хранение — отдельно от версий сайта, две копии (раздел
    * «Угол обзора камеры»).
+   * Данные помощника «Камера SatContact» (задача 5-15) приходят не через этот вход, а адресом страницы «#satcam=…»
+   * (satcamReadAddress); здесь — только чтение:
+   *   helper.decode(fragment)         — разбор строки передачи 'satcam=v1.<P>.<C>' (FORMAT.md §7), ничего не записывая
+   *                                     → { ok: true, json — текст JSON, data } | { ok: false, code, reason };
+   *   helper.state()                  — то же, что SatContactAr.getHelper().
    */
   window.SatContactCamera = {
     open: function () { return openArCamera(); },
@@ -4186,6 +5055,18 @@
       forget: forgetCameraFov,
       status: function () { fovStoreState(); return fovStoreStatus(); },
       ready: function () { return fovStoreState().ready.then(function () { return fovStoreStatus(); }); }
+    },
+    helper: {
+      version: SATCAM_VERSION,
+      decode: function (fragment) {
+        var r = satcamDecode(fragment);
+        return r.ok ? { ok: true, json: r.json, data: r.data } : { ok: false, code: r.code, reason: r.reason };
+      },
+      state: function () { return satcamPublic(); }
     }
   };
+
+  // Данные помощника «Камера SatContact» (5-15): адрес страницы — при её загрузке и при смене части после «#»
+  satcamReadAddress();
+  if (typeof window.addEventListener === 'function') window.addEventListener('hashchange', satcamReadAddress);
 })();

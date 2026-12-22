@@ -1380,6 +1380,227 @@ body {
   border-color: var(--accent);
 }
 
+/* ---------- Угол камеры (5-15): кнопка в верхней полосе и карточка угла ----------
+   Кнопка — между «Назад» и «ВСЕ» (верхняя полоса раздвигает своих детей по краям и середине), короткая: угол и знак
+   источника. Карточка — под верхней полосой; её место, ширину и наибольшую высоту задаёт ar.js (layoutFovCard): в высоком
+   окне — во всю ширину, выше черты прицела ориентира и кнопок правой панели; в низком окне (телефон боком) — левее зоны
+   прицела и выше строк HUD; под верхней строкой фокуса, а не помещается — на её месте. Текст прокручивается
+   (.ar-view__fov-card-body, сразу видны две строки), кнопки карточки и вопрос «Да / Нет» остаются на виду в одну строку. */
+.ar-view__fov-btn {
+  padding: 6px 8px;
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  line-height: 1.2;
+  color: rgba(255, 255, 255, 0.9);
+  background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+  backdrop-filter: blur(4px);
+}
+
+.ar-view__fov-btn[hidden] {
+  display: none !important;
+}
+
+.ar-view__fov-btn:hover,
+.ar-view__fov-btn:focus {
+  background: rgba(0, 0, 0, 0.5);
+  outline: none;
+}
+
+/* угол измерен помощником */
+.ar-view__fov-btn--helper {
+  border-color: rgba(126, 200, 126, 0.65);
+}
+
+/* данные помощника к этой камере не применены — причина в карточке */
+.ar-view__fov-btn--warn {
+  color: #ffb347;
+  border-color: rgba(255, 179, 71, 0.7);
+}
+
+.ar-view__fov-card {
+  position: absolute;
+  top: calc(52px + var(--safe-top));
+  left: 12px;
+  width: calc(100% - 24px);
+  max-width: 420px;
+  z-index: 15;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  line-height: 1.3;
+  text-align: left;
+  color: rgba(255, 255, 255, 0.95);
+  background: rgba(0, 0, 0, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: var(--radius-sm);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.ar-view__fov-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-right: 22px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.45) transparent;
+}
+
+.ar-view__fov-card[hidden],
+.ar-view__fov-card-note[hidden],
+.ar-view__fov-card-actions[hidden],
+.ar-view__fov-card-btn[hidden] {
+  display: none !important;
+}
+
+.ar-view__fov-card-text,
+.ar-view__fov-card-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ar-view__fov-card-note {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+/* данные помощника не приняты или не применены: причина — первой строкой карточки (в тесной карточке видна без прокрутки) */
+.ar-view__fov-card-note--bad {
+  order: -1;
+  color: #ffcf8a;
+}
+
+.ar-view__fov-card-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ar-view__fov-card-ask {
+  flex: 0 1 auto;
+}
+
+.ar-view__fov-card-btn {
+  display: inline-block;
+  padding: 6px 10px;
+  font-size: 0.8125rem;
+  font-family: var(--font-sans);
+  line-height: 1.2;
+  color: var(--text-primary);
+  background: rgba(82, 136, 193, 0.6);
+  border: 1px solid rgba(82, 136, 193, 0.4);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.ar-view__fov-card-btn:hover,
+.ar-view__fov-card-btn:focus {
+  background: rgba(82, 136, 193, 0.8);
+  outline: none;
+}
+
+.ar-view__fov-card-btn--danger {
+  background: rgba(190, 70, 60, 0.75);
+  border-color: rgba(230, 110, 100, 0.6);
+}
+
+/* Низкое окно (телефон боком): карточка плотнее — места между верхней полосой и строками HUD мало */
+@media (max-height: 520px) {
+  .ar-view__fov-card {
+    padding: 4px 8px;
+  }
+
+  .ar-view__fov-card-btn {
+    padding: 4px 8px;
+    font-size: 0.75rem;
+  }
+}
+
+.ar-view__fov-card-close {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font-size: 1.25rem;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.85);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+/* ---------- Полоса вне AR (5-15): данные помощника «Камера SatContact» приняты или не приняты ----------
+   Внизу страницы поверх списка, карты и новостей; экран AR (z-index 300) её закрывает — там те же слова в карточке угла. */
+.satcam-notice {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: calc(12px + var(--safe-bottom));
+  z-index: 280;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  line-height: 1.35;
+  color: var(--text-primary);
+  background: rgba(33, 45, 59, 0.97);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+
+.satcam-notice[hidden] {
+  display: none !important;
+}
+
+.satcam-notice--bad {
+  border-color: #e0a84f;
+}
+
+/* AR открыт, а камеры нет (кнопки угла на экране нет): полоса — поверх экрана AR, под его верхней полосой */
+.satcam-notice--over-ar {
+  top: calc(52px + var(--safe-top));
+  bottom: auto;
+  z-index: 320;
+}
+
+.satcam-notice__text {
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.satcam-notice__close {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  font-size: 1.25rem;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.85);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
 /* ---------- Верхняя строка фокуса (5-08): восход спутника под горизонтом, возраст наблюдения McCants ----------
    Под верхней панелью, по середине; по бокам — место для кнопок правой панели (в низком окне они стоят под верхней
    панелью, справа, 58 px от края). */

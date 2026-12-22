@@ -46,6 +46,12 @@
  * берёт AR: SatContactAr.getHints().screenAngle), в camera — угол кадра AR; поворот экрана при открытом AR — событие
  * screen-turn непрерывной записи (from — прежний угол, null — первый шаг после входа в AR, если телефон уже боком; to — новый;
  * w, h — окно, CSS px).
+ * С задачи 5-15 — раздел satcam сохранённого файла (arLog.satcam()): приём данных помощника «Камера SatContact» сайтом.
+ * События хранит сам сайт (SatContactAr.getHelper().events, последние 20, без времени): помощник открывает сайт адресом без
+ * ?arlog=1, и журнала в этот миг на странице нет — он забирает события при сохранении. receive — данные приняты (номер
+ * приёма, версия помощника, модель телефона, метки камер) или отказ с причиной; apply — данные применены к открытой камере
+ * (ключ камеры, угол, каким вариантом и чем взят) или отказ с причиной; reset — человек сбросил угол камеры. Из передачи в
+ * журнал идут только данные камер, модель телефона и версия помощника — известные сайту поля; самой строки передачи нет.
  *
  * Без консоли: если тег скрипта дописан в копию (make_copy.py --inject-log), открыть на телефоне адрес
  * с ?arlog=1 — слева на экране появятся кнопки «Отметка N», «Снимок», «Камера» (опыт 5-10), «Сохранить». То же из консоли:
@@ -307,6 +313,46 @@
         'рисуются метки; sup — 1 зум камеры работает, 0 нет',
       events: zoomLog.events.slice()
     };
+  }
+
+  /* ---------- раздел satcam (задача 5-15): приём данных помощника «Камера SatContact» ----------
+   * Сайт сам хранит последние события приёма (ar.js, satcamEvent): журнал их только забирает — SatContactAr.getHelper().
+   * Событие: seq — номер по порядку; kind — 'receive' (ok, receipt — номер приёма, app, mk, md, sdk, perm, cams — метки
+   * камер по данным, withFov — номера камер с углами; при отказе — code и reason словами) | 'apply' (ok, receipt, key — ключ
+   * камеры «метка|длинная×короткая», frameRate потока; принято — n, fov — угол, by: img | cr | vs0, q, match: size | ratio,
+   * variant { w, h, fps, buf }, note; отказ — code и reason) | 'reset' (key, receipt). Времени в событиях нет.
+   * На коде сайта без приёма (до 5-15) раздел есть, site: false. */
+  var SATCAM_EVENT_KEYS = ['seq', 'kind', 'ok', 'receipt', 'code', 'reason', 'app', 'mk', 'md', 'sdk', 'perm', 'cams', 'withFov',
+    'key', 'frameRate', 'n', 'fov', 'by', 'q', 'match', 'variant', 'note'];
+  function satcamData() {
+    var h = null;
+    try { h = window.SatContactAr && window.SatContactAr.getHelper ? window.SatContactAr.getHelper() : null; } catch (err) { h = null; }
+    var out = {
+      version: 1,
+      about: 'приём данных помощника «Камера SatContact» сайтом: события хранит сайт (последние 20, без времени), журнал их ' +
+        'забирает при сохранении. receive — данные приняты или отказ (code, reason); apply — применены к камере key (fov — ' +
+        'угол по длинной стороне потока, by — чем взят: img картинка, cr ответ камеры с урезом, vs0 ответ камеры без ' +
+        'стабилизации; variant — контрольный кадр) или отказ; reset — угол камеры сброшен человеком',
+      site: !!h
+    };
+    if (!h) return out;
+    out.receipt = h.receipt;
+    out.has = !!h.has;
+    out.app = h.app;
+    out.dev = h.dev ? { mk: h.dev.mk, md: h.dev.md, sdk: h.dev.sdk } : null;
+    out.cameras = (h.cameras || []).slice();
+    out.applied = h.applied || {};
+    out.reset = h.reset || {};
+    out.key = h.key;
+    out.pending = !!h.pending;
+    out.last = h.last || null;
+    // события — только известные поля
+    out.events = (h.events || []).map(function (e) {
+      var ev = {};
+      SATCAM_EVENT_KEYS.forEach(function (k) { if (e && e[k] !== undefined) ev[k] = e[k]; });
+      return ev;
+    });
+    return out;
   }
 
   /* ---------- угол экрана (задача 5-08) ----------
@@ -778,6 +824,7 @@
     var d = { info: await info(), marks: marks, records: records, fixesSeen: fixes, state: state(), track: trackData(),
              gyro: gyroData() };
     d.zoom = zoomData();            // 5-24: лупа во времени
+    d.satcam = satcamData();        // 5-15: приём данных помощника «Камера SatContact»
     return d;
   }
 
@@ -1176,6 +1223,7 @@
     track: trackData,
     gyro: gyroData,
     zoom: zoomData,
+    satcam: satcamData,
     json: function () { return lastJson || JSON.stringify({ marks: marks, records: records }, null, 1); },
     clear: function () {
       marks.length = 0; records.length = 0;

@@ -170,6 +170,12 @@
       </div>
     </div>
 
+    <!-- Полоса вне AR (5-15): данные помощника «Камера SatContact» приняты или не приняты и почему; текст ставит ar.js -->
+    <div id="satcamNotice" class="satcam-notice" role="status" hidden>
+      <span id="satcamNoticeText" class="satcam-notice__text"></span>
+      <button type="button" id="satcamNoticeClose" class="satcam-notice__close" aria-label="Закрыть">&#215;</button>
+    </div>
+
     <!-- Модуль 3: AR-трекер (SPA-переход) -->
     <div id="arView" class="ar-view" hidden>
       <video id="arVideo" class="ar-view__video" autoplay playsinline muted></video>
@@ -178,6 +184,9 @@
 
       <header class="ar-view__header">
         <button type="button" id="arBack" class="ar-view__back" aria-label="Назад">&#x2B05; Назад</button>
+        <!-- Угол камеры (5-15): коротко — угол и знак источника (✓ помощник, ≈ по умолчанию, • сохранён раньше); полные слова —
+             в карточке угла #arFovInfo. Видна, когда камера открыта -->
+        <button type="button" id="arFovBtn" class="ar-view__fov-btn" aria-label="Угол камеры" aria-expanded="false" hidden>Угол &#8776;67,5&#176;</button>
         <button type="button" id="arShowAll" class="ar-view__all">ВСЕ</button>
       </header>
 
@@ -185,6 +194,26 @@
       <div id="arFocusNote" class="ar-view__focus-note" hidden>
         <span id="arFocusRise" class="ar-view__focus-note-line" hidden></span>
         <span id="arFocusObs" class="ar-view__focus-note-line" hidden></span>
+      </div>
+
+      <!-- Карточка угла камеры (5-15): какой угол действует и откуда, почему не применены данные помощника «Камера
+           SatContact», сброс угла этой камеры с подтверждением. Место — под верхней полосой, задаёт ar.js (layoutFovCard):
+           не на прицеле, не на строках HUD и не на кнопках; под верхней строкой фокуса, а если там не помещается — на её
+           месте. Ссылку на помощника сюда добавляет ar.js — только на Android и только на сайтах SatContact; здесь её нет -->
+      <div id="arFovInfo" class="ar-view__fov-card" hidden>
+        <button type="button" id="arFovCloseBtn" class="ar-view__fov-card-close" aria-label="Закрыть">&#215;</button>
+        <div id="arFovInfoBody" class="ar-view__fov-card-body">
+          <p id="arFovInfoText" class="ar-view__fov-card-text"></p>
+          <p id="arFovInfoNote" class="ar-view__fov-card-note" hidden></p>
+        </div>
+        <div id="arFovInfoActions" class="ar-view__fov-card-actions">
+          <button type="button" id="arFovResetBtn" class="ar-view__fov-card-btn" hidden>Сбросить угол</button>
+        </div>
+        <div id="arFovConfirm" class="ar-view__fov-card-actions" hidden>
+          <span id="arFovConfirmText" class="ar-view__fov-card-ask">Сбросить угол?</span>
+          <button type="button" id="arFovResetYes" class="ar-view__fov-card-btn ar-view__fov-card-btn--danger">Да</button>
+          <button type="button" id="arFovResetNo" class="ar-view__fov-card-btn">Нет</button>
+        </div>
       </div>
 
       <div id="arCrosshair" class="ar-view__crosshair"></div>
