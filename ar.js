@@ -197,6 +197,13 @@
   const RISE_LEO_PERIOD_MIN = 225;
   const RISE_CHUNK = 300;
   const RISE_MOVE_KM = 10;
+  // Стрелка к цели в строке разности панели калибровки (задача 5-27, проба владельца 22.12.2026). В панели калибровки
+  // картинку ведёт компас, а он может ошибаться на десятки градусов (проба: 24–31° и гуляет) — стрелка только примерная.
+  // Поэтому она не зависит от кадра (с лупой 4× кадр — ±5°, меньше ошибки компаса): видна, пока расчётное место цели
+  // дальше CALIB_HINT_FAR_DEG от оси камеры, пропадает ближе CALIB_HINT_NEAR_DEG (между ними — как была: без мигания на
+  // границе; ближе направление от шума компаса скачет) — то есть «по компасу цель у прицела», не раньше.
+  const CALIB_HINT_FAR_DEG = 4;
+  const CALIB_HINT_NEAR_DEG = 3;
 
   /* ====== DOM ====== */
   let elVideo, elCanvas, elCanvasGL, elBack, elShowAll;
@@ -325,6 +332,7 @@
   let riseTimerId = null;
   let arrowSpacePx = null;          // свободное место вокруг прицела для стрелки, px (measureArrowSpace); null — неизвестно
   let arrowRects = [];              // видимые строки и кнопки поверх холста — [{ l, t, r, b }] в px холста (для стрелки)
+  let calibHintOn = false;          // 5-27: стрелка к цели в строке разности панели калибровки сейчас показана
 
   /* ====== Аудио ====== */
   let audioCtx = null;
@@ -2780,17 +2788,25 @@
       ? targetPosition(selectedCalibTarget, getGpsCoords(), new Date(now)) : null;
     if (!pos) {
       elCalibDelta.hidden = true;
+      calibHintOn = false;
       return;
     }
     var heading = sensorHeading();
     var delta = wrap180(pos.azimuth - heading);
-    // 5-08 (Р3.3): где цель — высота словами; пока цель не в кадре — стрелка перед строкой (куда повернуть телефон: то же
-    // направление, что у стрелки из прицела, по нынешней картинке — до калибровки по компасу) и слова «не в кадре»
+    // 5-08 (Р3.3): где цель — высота словами и стрелка перед строкой: куда повернуть телефон (то же направление, что у
+    // стрелки из прицела, по нынешней картинке). 5-27: в панели калибровки картинку ведёт компас, и стрелка честна только
+    // как примерная: о кадре строка ничего не утверждает (слов «не в кадре» нет), сразу за стрелкой — «примерно, по
+    // компасу»; стрелка видна, пока расчётное место цели не у прицела (CALIB_HINT_FAR_DEG / CALIB_HINT_NEAR_DEG), а не
+    // пока оно вне кадра. Картинку ведёт лента без компаса, ещё не откалиброванная (компаса нет: её ноль курса случаен), —
+    // направления нет вовсе: ни стрелки, ни слов.
     var fh = frameHint(pos.azimuth, pos.elevation);
-    var off = !!(fh && !fh.inFrame && fh.dirDeg != null);
-    elCalibDelta.textContent = 'Азимут цели ' + formatDeg(pos.azimuth) + ' · камера ' + formatDeg(heading) +
-      ' · разница ' + (delta >= 0 ? '+' : '−') + formatDeg(Math.abs(delta)) + ' · высота цели ' + formatDeg(pos.elevation) +
-      (off ? ' · не в кадре' : '');
+    var byCompass = sensorState.feed === 'absolute' || (sensorState.feed === 'relative' && relativeIsCompass);
+    calibHintOn = !!(fh && byCompass && fh.dirDeg != null &&
+      fh.offDeg > (calibHintOn ? CALIB_HINT_NEAR_DEG : CALIB_HINT_FAR_DEG));
+    var off = calibHintOn;            // стрелка показана (класс ar-view__calib-delta--off — имя с 5-08)
+    elCalibDelta.textContent = (off ? 'примерно, по компасу · ' : '') +
+      'Азимут цели ' + formatDeg(pos.azimuth) + ' · камера ' + formatDeg(heading) +
+      ' · разница ' + (delta >= 0 ? '+' : '−') + formatDeg(Math.abs(delta)) + ' · высота цели ' + formatDeg(pos.elevation);
     elCalibDelta.classList.toggle('ar-view__calib-delta--off', off);
     elCalibDelta.dataset.arrowDeg = off ? String(Math.round(fh.dirDeg * 10) / 10) : '';
     if (elCalibDelta.style && elCalibDelta.style.setProperty) {
