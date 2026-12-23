@@ -46,6 +46,11 @@
  * берёт AR: SatContactAr.getHints().screenAngle), в camera — угол кадра AR; поворот экрана при открытом AR — событие
  * screen-turn непрерывной записи (from — прежний угол, null — первый шаг после входа в AR, если телефон уже боком; to — новый;
  * w, h — окно, CSS px).
+ * С задачи 5-28 — метка цели «по компасу» до калибровки: у отметки и «Снимка», сделанных в панели калибровки, пока сайт
+ * показывает на картинке метку выбранной цели и стрелку к ней, — поле calibView (byCompass: true, сдвиг метки от прицела
+ * offDeg, «разница» строки панели deltaDeg, показана ли стрелка и куда — arrow, arrowDirDeg); только относительные числа.
+ * «Снимок» до калибровки показывает метку и стрелку (холст AR — как после калибровки). Поля кадра AR (arMatrix, camera,
+ * arCameraAz, arCorrection) у отметки — по-прежнему только от кадров после калибровки: кадры панели калибровки в них не идут.
  * С задачи 5-15 — раздел satcam сохранённого файла (arLog.satcam()): приём данных помощника «Камера SatContact» сайтом.
  * События хранит сам сайт (SatContactAr.getHelper().events, последние 20, без времени): помощник открывает сайт адресом без
  * ?arlog=1, и журнала в этот миг на странице нет — он забирает события при сохранении. receive — данные приняты (номер
@@ -355,6 +360,23 @@
     return out;
   }
 
+  /* ---------- метка цели «по компасу» до калибровки (задача 5-28) ----------
+   * В панели калибровки сайт рисует на картинке метку выбранной цели там, где она по компасу, и стрелку из прицела к ней
+   * (SatContactAr.getHints().calibView). Отметка и «Снимок», сделанные в это время, несут поле calibView:
+   * { byCompass: true — метка показана «по компасу», offDeg — её сдвиг от прицела, градусы, deltaDeg — «разница» строки
+   * панели (со знаком), arrow — показана ли стрелка, arrowDirDeg — куда она смотрит на экране (0 — вправо, 90 — вверх) }.
+   * Только относительные числа: ни азимута цели, ни курса. Метки нет (цель не выбрана, компас молчит, калибровка уже
+   * сделана) или код сайта прежний — поля нет. */
+  function calibViewNow() {
+    try {
+      var h = window.SatContactAr && window.SatContactAr.getHints ? window.SatContactAr.getHints() : null;
+      var c = h && h.calibView;
+      if (!c || !c.byCompass) return null;
+      return { byCompass: true, offDeg: r3(c.offDeg), deltaDeg: r3(c.deltaDeg), arrow: !!c.arrow,
+               arrowDirDeg: c.arrow && c.dirDeg != null ? r3(c.dirDeg) : null };
+    } catch (err) { return null; }
+  }
+
   /* ---------- угол экрана (задача 5-08) ----------
    * Угол — как его берёт AR (SatContactAr.getHints().screenAngle); у кода без него — screen.orientation.angle. На каждом шаге
    * непрерывной записи (AR открыт) — событие screen-turn, если угол сменился; на первом шаге после входа — если телефон уже
@@ -564,6 +586,9 @@
     if (st && st.targets) rec.targets = st.targets;          // где сайт считает Солнце, Луну и ориентир сейчас
     if (st && st.landmark) rec.landmark = st.landmark;
     if (st && st.landmarkFix) rec.landmarkFix = st.landmarkFix;
+    // 5-28: отметка (и «Снимок») в панели калибровки, когда на картинке показана метка цели «по компасу»
+    var cvw = calibViewNow();
+    if (cvw) rec.calibView = cvw;
     marks.push(rec);
     table();
     return rec;
@@ -619,6 +644,9 @@
         var m = params && params.orientationMatrix;
         // с задачи 5-05 (v32) угол обзора один — по длинной стороне кадра потока; фокус в px отдаёт getView()
         var view = r.getView ? r.getView() : null;
+        // 5-28: кадр панели калибровки (метка цели «по компасу») — не кадр показа: поля кадра AR у отметки (arMatrix, camera,
+        // arCameraAz, поправка) — по-прежнему только от кадров после калибровки; о метке «по компасу» говорит поле calibView
+        var lastShown = tap.last, calibFrame = !!(params && params.mode === 'calibrating');
         tap.last = { time: Date.now(), mode: params.mode, focusedId: params.focusedId,
                      fovLongDeg: params.fovLongDeg, streamWidth: params.streamWidth, streamHeight: params.streamHeight,
                      focalPx: view ? view.focalPx : null, viewWidth: view ? view.width : null, viewHeight: view ? view.height : null,
@@ -629,6 +657,7 @@
                      landmarkScreen: r.getLandmark ? r.getLandmark() : null,
                      // 5-08: угол экрана кадра (телефон боком — метки в осях экрана); старый код угла не передаёт — 0
                      screenAngle: typeof params.screenAngle === 'number' ? params.screenAngle : 0 };
+        if (calibFrame) tap.last = lastShown;
         if (tap.pendingSnap) { var job = tap.pendingSnap; tap.pendingSnap = null; job(composite()); }
       } catch (err) { tap.error = String(err); }
       return res;

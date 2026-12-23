@@ -234,13 +234,25 @@
   const RISE_LEO_PERIOD_MIN = 225;
   const RISE_CHUNK = 300;
   const RISE_MOVE_KM = 10;
-  // Стрелка к цели в строке разности панели калибровки (задача 5-27, проба владельца 22.12.2026). В панели калибровки
-  // картинку ведёт компас, а он может ошибаться на десятки градусов (проба: 24–31° и гуляет) — стрелка только примерная.
-  // Поэтому она не зависит от кадра (с лупой 4× кадр — ±5°, меньше ошибки компаса): видна, пока расчётное место цели
-  // дальше CALIB_HINT_FAR_DEG от оси камеры, пропадает ближе CALIB_HINT_NEAR_DEG (между ними — как была: без мигания на
-  // границе; ближе направление от шума компаса скачет) — то есть «по компасу цель у прицела», не раньше.
+  // Вид «до калибровки» (задача 5-28, решение владельца 22.12.2026): в панели калибровки на картинке камеры — метка
+  // выбранной цели там, где она по компасу (пунктир, полупрозрачная, подпись «… — по компасу»; рисует ar-render.js), и
+  // стрелка из прицела к ней, как к спутнику, с тем же числом «разницы», что в строке панели. Стрелки и слов в строке
+  // панели (5-27) больше нет. В панели калибровки картинку ведёт компас, а он может ошибаться на десятки градусов (проба
+  // владельца 22.12.2026: 24–31° и гуляет) — расхождение метки с настоящей целью видно глазами.
+  // Правило показа стрелки — с задачи 5-27: от кадра не зависит (с лупой 4× кадр — ±5°, меньше ошибки компаса); видна, пока
+  // расчётное место цели дальше CALIB_HINT_FAR_DEG от оси камеры, пропадает ближе CALIB_HINT_NEAR_DEG (между ними — как
+  // была: без мигания на границе; ближе направление от шума компаса скачет) — то есть «по компасу цель у прицела».
   const CALIB_HINT_FAR_DEG = 4;
   const CALIB_HINT_NEAR_DEG = 3;
+  // Зона прицела калибровки, px от центра экрана, — по style.css (.ar-view__calib-crosshair--sun, --moon, --landmark): круг с
+  // чертами (r) и, у ориентира, длинная вертикальная черта. Стрелка из прицела начинается за этой зоной, подпись метки в неё
+  // не ставится: там человек смотрит на настоящую цель.
+  const CALIB_AIM_ZONE = {
+    sun: { r: 52 },                                     // круг 80 px и черты на 12 px за ним
+    moon: { r: 50 },                                    // круг 80 px и черты на 10 px за ним
+    landmark: { r: 32, barHalfW: 1, barHalfH: 108 }     // круг 36 px, поперечная черта ±32 px, вертикальная ±108 px
+  };
+  const CALIB_CAPTIONS = { sun: 'Солнце — по компасу', moon: 'Луна — по компасу', landmark: 'Ориентир — по компасу' };
 
   /* ====== DOM ====== */
   let elVideo, elCanvas, elCanvasGL, elBack, elShowAll;
@@ -374,7 +386,17 @@
   let riseTimerId = null;
   let arrowSpacePx = null;          // свободное место вокруг прицела для стрелки, px (measureArrowSpace); null — неизвестно
   let arrowRects = [];              // видимые строки и кнопки поверх холста — [{ l, t, r, b }] в px холста (для стрелки)
-  let calibHintOn = false;          // 5-27: стрелка к цели в строке разности панели калибровки сейчас показана
+  let calibHintOn = false;          // стрелка из прицела к метке цели до калибровки сейчас показана (правило 5-27)
+  // 5-28: строка разности при её последнем обновлении — { id, azimuth, elevation, delta, deltaText } или null (строки нет);
+  // метка цели до калибровки берёт место цели отсюда, а число при стрелке — тот же текст deltaText: одно значение с одним
+  // тактом обновления
+  let calibLine = null;
+  // 5-28: что показано в последнем кадре панели калибровки — { offDeg, deltaDeg, arrow, dirDeg } или null (метки нет); для
+  // журнала
+  let calibViewInfo = null;
+  let calibViewBlank = true;        // холст панели калибровки сейчас чист (показывать нечего — кадр не перерисовывается)
+  let calibPanelTop = null;         // верх панели калибровки при последнем замере места для стрелки, px
+  let rendererReady = false;        // рендер создан (с 5-28 — при входе в AR: он рисует и панель калибровки)
 
   /* ====== Аудио ====== */
   let audioCtx = null;
@@ -3627,32 +3649,107 @@
       ? targetPosition(selectedCalibTarget, getGpsCoords(), new Date(now)) : null;
     if (!pos) {
       elCalibDelta.hidden = true;
-      calibHintOn = false;
+      calibLine = null;
       return;
     }
     var heading = sensorHeading();
     var delta = wrap180(pos.azimuth - heading);
-    // 5-08 (Р3.3): где цель — высота словами и стрелка перед строкой: куда повернуть телефон (то же направление, что у
-    // стрелки из прицела, по нынешней картинке). 5-27: в панели калибровки картинку ведёт компас, и стрелка честна только
-    // как примерная: о кадре строка ничего не утверждает (слов «не в кадре» нет), сразу за стрелкой — «примерно, по
-    // компасу»; стрелка видна, пока расчётное место цели не у прицела (CALIB_HINT_FAR_DEG / CALIB_HINT_NEAR_DEG), а не
-    // пока оно вне кадра. Картинку ведёт лента без компаса, ещё не откалиброванная (компаса нет: её ноль курса случаен), —
-    // направления нет вовсе: ни стрелки, ни слов.
-    var fh = frameHint(pos.azimuth, pos.elevation);
-    var byCompass = sensorState.feed === 'absolute' || (sensorState.feed === 'relative' && relativeIsCompass);
-    calibHintOn = !!(fh && byCompass && fh.dirDeg != null &&
-      fh.offDeg > (calibHintOn ? CALIB_HINT_NEAR_DEG : CALIB_HINT_FAR_DEG));
-    var off = calibHintOn;            // стрелка показана (класс ar-view__calib-delta--off — имя с 5-08)
-    elCalibDelta.textContent = (off ? 'примерно, по компасу · ' : '') +
-      'Азимут цели ' + formatDeg(pos.azimuth) + ' · камера ' + formatDeg(heading) +
-      ' · разница ' + (delta >= 0 ? '+' : '−') + formatDeg(Math.abs(delta)) + ' · высота цели ' + formatDeg(pos.elevation);
-    elCalibDelta.classList.toggle('ar-view__calib-delta--off', off);
-    elCalibDelta.dataset.arrowDeg = off ? String(Math.round(fh.dirDeg * 10) / 10) : '';
-    if (elCalibDelta.style && elCalibDelta.style.setProperty) {
-      // стрелка — псевдоэлемент ::before, смотрит вправо; поворот CSS — по часовой, угол dirDeg — против часовой
-      elCalibDelta.style.setProperty('--calib-arrow-rot', (off ? -fh.dirDeg : 0).toFixed(1) + 'deg');
-    }
+    // 5-08 (Р3.3): где цель — её высота словами. 5-28: стрелки и слов «примерно, по компасу» в строке (5-27) больше нет —
+    // куда повернуть телефон, показывают метка цели «по компасу» на картинке и стрелка из прицела к ней (calibViewNow);
+    // число при стрелке — этот же текст «разницы»: строка и стрелка меняют его в один миг.
+    var deltaText = (delta >= 0 ? '+' : '−') + formatDeg(Math.abs(delta));
+    calibLine = { id: selectedCalibTarget, azimuth: pos.azimuth, elevation: pos.elevation, delta: delta, deltaText: deltaText };
+    elCalibDelta.textContent = 'Азимут цели ' + formatDeg(pos.azimuth) + ' · камера ' + formatDeg(heading) +
+      ' · разница ' + deltaText + ' · высота цели ' + formatDeg(pos.elevation);
     elCalibDelta.hidden = false;
+  }
+
+  /* ==========================================================================
+     Вид «до калибровки» (задача 5-28): что нарисовать на картинке, пока открыта панель калибровки
+     ========================================================================== */
+  /**
+   * Метка выбранной цели «по компасу» и стрелка к ней — параметр calibView кадра (ar-render.js, drawCalibView) или null.
+   * Метка есть, когда строка разности на экране (цель выбрана и доступна, датчики отвечают) и картинку ведёт компас. Картинку
+   * ведёт лента без компаса, ещё не откалиброванная (компаса нет: её ноль курса случаен), — направления нет вовсе: ни метки,
+   * ни стрелки. Место цели — из строки разности (обновляется не реже раза в секунду); у ориентира высота не задана — метка
+   * на азимуте по компасу и на высоте оси камеры (так же после калибровки её высота — высота прицела в миг нажатия).
+   * Стрелка видна, пока расчётное место дальше CALIB_HINT_FAR_DEG от оси камеры, и пропадает ближе CALIB_HINT_NEAR_DEG.
+   */
+  function calibViewNow() {
+    if (!active || calibState !== 'calibrating' || !sensorReady || !calibLine || calibLine.id !== selectedCalibTarget) {
+      calibHintOn = false;
+      return null;
+    }
+    var byCompass = sensorState.feed === 'absolute' || (sensorState.feed === 'relative' && relativeIsCompass);
+    var id = calibLine.id;
+    var el = id === 'landmark' ? cameraAxisElevation(orientationMatrix) : calibLine.elevation;
+    var fh = byCompass ? frameHint(calibLine.azimuth, el) : null;
+    if (!fh) {
+      calibHintOn = false;
+      return null;
+    }
+    calibHintOn = fh.dirDeg != null && fh.offDeg > (calibHintOn ? CALIB_HINT_NEAR_DEG : CALIB_HINT_FAR_DEG);
+    return { id: id, azimuth: calibLine.azimuth, elevation: el, caption: CALIB_CAPTIONS[id] || '', hint: fh,
+      arrow: calibHintOn, arrowText: calibLine.deltaText, deltaDeg: calibLine.delta, zone: CALIB_AIM_ZONE[id] || null };
+  }
+
+  /** Кадр панели калибровки: метка цели и стрелка — или чистый холст, если показывать нечего (тогда один раз). */
+  function drawCalibFrame() {
+    var renderer = window.SatContactArRender;
+    if (!renderer || !rendererReady) return;
+    var cv = calibViewNow();
+    if (!cv) calibViewInfo = null;
+    if (!cv && calibViewBlank) return;
+    calibViewBlank = !cv;
+    // панель калибровки сменила высоту (выбрана цель — появилась строка разности, строки ориентира) — место для стрелки
+    // заново, не дожидаясь такта в 1 с
+    if (cv && elCalibPanel && elCalibPanel.getBoundingClientRect) {
+      var panelTop = elCalibPanel.getBoundingClientRect().top;
+      if (panelTop !== calibPanelTop) { calibPanelTop = panelTop; measureArrowSpace(); }
+    }
+    var frame = { mode: 'calibrating', orientationMatrix: orientationMatrix, calibView: cv, arrowRects: arrowRects };
+    frame.fovLongDeg = currentFovLongDeg();
+    frame.streamWidth = elVideo ? elVideo.videoWidth : 0;
+    frame.streamHeight = elVideo ? elVideo.videoHeight : 0;
+    frame.zoom = currentZoom();
+    frame.screenAngle = screenAngleDeg();
+    renderer.draw(frame);
+    if (cv) {
+      // стрелка нарисована? (правило показа её разрешило, и ей нашлось место между прицелом, строками, кнопками и меткой)
+      var drawn = renderer.getHints ? renderer.getHints() : null;
+      calibViewInfo = { offDeg: cv.hint.offDeg, deltaDeg: cv.deltaDeg, dirDeg: cv.hint.dirDeg,
+        arrow: !!(drawn && drawn.arrow && drawn.arrow.len > 0) };
+    }
+  }
+
+  /**
+   * Цикл кадров панели калибровки: тот же такт, что у показа спутников (RENDER_INTERVAL_MS), та же заявка rafId — идёт
+   * только один из двух циклов; выход из AR и «Зафиксировать» его останавливают.
+   */
+  function calibLoop() {
+    if (!active || calibState !== 'calibrating') return;
+    rafId = requestAnimationFrame(calibLoop);
+    var now = Date.now();
+    var due = now - lastRenderTime >= RENDER_INTERVAL_MS;      // не чаще кадров показа
+    if (!due) return;
+    lastRenderTime = now;
+    drawCalibFrame();
+  }
+
+  function startCalibFrames() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    ensureRenderer();
+    calibViewBlank = false;         // первый кадр чистит холст, что бы на нём ни осталось
+    calibPanelTop = null;
+    lastRenderTime = 0;
+    rafId = requestAnimationFrame(calibLoop);
+  }
+
+  /** Рендер создаётся один раз за вход в AR (до 5-28 — при первом «Зафиксировать»). */
+  function ensureRenderer() {
+    if (rendererReady || !window.SatContactArRender) return;
+    window.SatContactArRender.init(elCanvasGL, elCanvas);
+    rendererReady = true;
   }
 
   /**
@@ -3881,6 +3978,12 @@
 
   function enterRendering() {
     calibState = 'rendering';
+    // 5-28: цикл кадров панели калибровки остановлен, метки «по компасу» и стрелки к ней на холсте больше нет — дальше
+    // рисует показ
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    if (rendererReady && window.SatContactArRender) window.SatContactArRender.clear();
+    calibHintOn = false;
+    calibViewInfo = null;
     showCalibPanel(false);
     updateCalibCrosshair();
     updateHoldUi();
@@ -3947,6 +4050,7 @@
     updateCalibButtons();
     clearCelestialAvailTimer();
     celestialAvailTimerId = setInterval(updateCalibTargetsAvailability, CELESTIAL_AVAILABILITY_INTERVAL_MS);
+    startCalibFrames();             // 5-28: вид «до калибровки» для вновь выбранной цели
   }
 
   /* ==========================================================================
@@ -3968,6 +4072,11 @@
 
   function onCanvasClick(evt) {
     if (!active) return;
+    // 5-28 (доработка 1): пока открыта панель калибровки — первой и повторной после «↻ Калиб.» — нажатие по картинке ничего
+    // не меняет. Спутников на холсте в это время нет, на нём метка цели «по компасу» и стрелка к ней: нажатие по ним (или
+    // мимо) снимало фокус со спутника — пропадала строка АЗ/ЭЛ, а у набора из нескольких спутников фокус не возвращался и
+    // после «Зафиксировать».
+    if (calibState !== 'rendering') return;
     var rect = elCanvas.getBoundingClientRect();
     var x = evt.clientX - rect.left;
     var y = evt.clientY - rect.top;
@@ -4434,6 +4543,10 @@
    */
   var HINT_SPACE_IDS = ['arBack', 'arShowAll', 'arFocusNote', 'arGpsStatusRow', 'arHoldRow', 'arJerkWarn', 'arHoldWarn',
     'arDriftRow', 'arTelemetryRow', 'arRecalibBtn', 'arZoomBtn', 'arSoundToggle', 'arFovInfo'];
+  // 5-28: пока открыта панель калибровки, стрелка из прицела к метке цели обходит ещё саму панель и кнопку угла камеры
+  // (эта стрелка начинается за прицелом калибровки и дотягивается дальше стрелки к спутнику). После калибровки список
+  // прежний: стрелка к спутнику не меняется.
+  var CALIB_SPACE_IDS = ['arFovBtn', 'arCalibPanel'];
   function measureArrowSpace() {
     layoutFovCard();                // 5-15: открытая карточка угла — на своё место до замера (стрелка обходит и её)
     arrowSpacePx = null;
@@ -4443,7 +4556,8 @@
     if (!(cr.width > 0 && cr.height > 0)) return;
     var cx = cr.left + cr.width / 2, cy = cr.top + cr.height / 2;
     var best = null;
-    HINT_SPACE_IDS.forEach(function (id) {
+    var ids = calibState === 'calibrating' ? HINT_SPACE_IDS.concat(CALIB_SPACE_IDS) : HINT_SPACE_IDS;
+    ids.forEach(function (id) {
       var el = document.getElementById(id);
       if (!el || el.hidden || !el.getBoundingClientRect) return;
       var r = el.getBoundingClientRect();
@@ -4696,9 +4810,7 @@
     if (renderingStarted) return;
     renderingStarted = true;
 
-    if (window.SatContactArRender) {
-      window.SatContactArRender.init(elCanvasGL, elCanvas);
-    }
+    ensureRenderer();
 
     slowLoop();
     startTrajectoryTimer();
@@ -4812,6 +4924,7 @@
     // Панель калибровки видна сразу: её строка состояния говорит, чего AR ждёт или что не получилось.
     showCalibPanel(true);
     updateCalibButtons();
+    startCalibFrames();             // 5-28: метка выбранной цели «по компасу» и стрелка к ней — ещё до «Зафиксировать»
 
     await Promise.all(starting);
     if (session !== arSession || !active) return;   // из AR вышли, пока шло ожидание
@@ -4857,6 +4970,11 @@
     if (window.SatContactArRender) {
       window.SatContactArRender.destroy();
     }
+    rendererReady = false;
+    calibLine = null;
+    calibViewInfo = null;
+    calibViewBlank = true;
+    calibHintOn = false;
 
     state = 'overview';
     focusedNoradId = null;
@@ -4961,7 +5079,9 @@
     // status: 'searching' | 'rise' | 'none', riseMs, geo } или null), note — верхняя строка фокуса ({ shown, rise, obs } —
     // тексты строк), mccantsDays — возраст наблюдения McCants у спутника в фокусе (сутки) или null, arrowRects — строки и
     // кнопки поверх холста, что стрелка из прицела обходит ([{ l, t, r, b }], px холста), arrowSpacePx —
-    // свободное место вокруг прицела для стрелки (px) или null
+    // свободное место вокруг прицела для стрелки (px) или null; calibView (5-28) — метка цели «по компасу» в последнем
+    // кадре панели калибровки: { byCompass: true, offDeg — её сдвиг от прицела, deltaDeg — «разница» строки панели,
+    // arrow — показана ли стрелка, dirDeg — направление на метку на экране } или null (метки нет)
     getHints: function () {
       return {
         screenAngle: screenAngleDeg(),
@@ -4974,7 +5094,8 @@
         },
         mccantsDays: focusedNoradId ? mccantsObsAgeDays(focusedNoradId, Date.now()) : null,
         arrowRects: arrowRects.map(function (q) { return Object.assign({}, q); }),
-        arrowSpacePx: arrowSpacePx
+        arrowSpacePx: arrowSpacePx,
+        calibView: calibViewInfo ? Object.assign({ byCompass: true }, calibViewInfo) : null
       };
     },
     // только для чтения: модель камеры — угол обзора по длинной стороне кадра (сохранённый для камеры или обычный) и

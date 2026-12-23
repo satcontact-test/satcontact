@@ -1934,26 +1934,9 @@ body {
   display: none !important;
 }
 
-/* 5-08: перед строкой разности — стрелка, куда повернуть телефон к цели калибровки (ar.js, updateLiveDelta: поворот —
-   переменная --calib-arrow-rot; стрелка смотрит вправо). Псевдоэлемент не входит в текст строки.
-   5-27 (проба владельца 22.12.2026: у треугольника 14 × 14 px не понять, какой угол — остриё): стрелка вытянутая, как у
-   прицела, — белое древко и красный наконечник, длина 20 px при ширине 8 px (при любом повороте не выходит из своей
-   строки дальше чем на 2 px). Нарисована фонами одного блока: древко — полоса 11 × 3 px слева по середине, наконечник
-   10 × 8 px справа — две половины (косые переходы цвета). */
-.ar-view__calib-delta--off::before {
-  content: '';
-  display: inline-block;
-  width: 20px;
-  height: 8px;
-  margin-right: 8px;
-  vertical-align: middle;
-  background:
-    linear-gradient(to top right, #ff3b30 49%, transparent 51%) right top / 10px 4px no-repeat,
-    linear-gradient(to bottom right, #ff3b30 49%, transparent 51%) right bottom / 10px 4px no-repeat,
-    linear-gradient(#fff, #fff) left center / 11px 3px no-repeat;
-  transform: rotate(var(--calib-arrow-rot, 0deg));
-  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.9));
-}
+/* 5-28: стрелки перед строкой разности (5-08, 5-27 — псевдоэлемент .ar-view__calib-delta--off::before) больше нет: куда
+   повернуть телефон к цели калибровки, показывают метка цели «по компасу» на картинке и стрелка из прицела к ней
+   (ar.js, calibViewNow; ar-render.js, drawCalibView). В строке — только числа. */
 
 /* --- Кнопки целей калибровки (один ряд; переносится, если кнопок станет больше) --- */
 .ar-view__calib-targets {

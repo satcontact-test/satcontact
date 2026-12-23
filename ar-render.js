@@ -72,6 +72,22 @@
   var ARROW_FONT = 'bold 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
   // подсказки последнего кадра — только для чтения (getHints): горизонт, буквы, риски, метка тела, подписи меток, стрелка
   var lastHints = null;
+  // Вид «до калибровки» (задача 5-28, решение владельца 22.12.2026): в панели калибровки на картинке — метка выбранной
+  // цели там, где она по компасу, и стрелка из прицела к ней. Чтобы на метку не наводили прицел вместо настоящей цели, она
+  // другого вида, чем после калибровки: пунктир, непрозрачность CALIB_PRE_ALPHA от вида «после», подпись «… — по компасу».
+  var CALIB_PRE_ALPHA = 0.5;
+  // Тёмная обводка под пунктиром рисуется слабее цветной линии: в сердцевине штриха обводка и цвет складываются, и вместе
+  // они не должны быть плотнее 0,6 от вида «после» (обводка 0,6 × 0,3 и цвет 0,5 дают 0,59; при 0,5 выходило 0,65)
+  var CALIB_PRE_UNDER_ALPHA = 0.3;
+  var CALIB_PRE_DASH = [5, 4];
+  var CALIB_PRE_CAPTION_ALPHA = 0.85;   // подпись читается: в ней слова «по компасу»
+  var CALIB_ZONE_PAD_PX = 4;            // стрелка начинается на столько дальше края прицела калибровки
+  var CALIB_PRE_KEEP_PX = 6;            // стрелка и её число не подходят к метке «до» ближе, чем на столько от её края
+  var LANDMARK_MARK_R = 10;             // полуразмер ромба метки ориентира, px
+  var LANDMARK_MARK_HALF_H = 34;        // её вертикальные линии — до стольких px вверх и вниз
+  var arrowR0 = ARROW_R0_PX;            // начало стрелки из прицела, px от центра (при калибровке — за прицелом калибровки)
+  var preCaptionSpot = -1;              // место подписи метки «до» в прошлом кадре (номер в списке мест); −1 — подписи не было
+  var arrowTextGap = ARROW_TEXT_GAP_PX; // центр числа при стрелке — на столько за острием (у числа «разницы» — по его ширине)
   var lastLabel = null;             // подпись последней нарисованной метки (drawMarker) или null
 
   /* ====== WebGL: шейдеры, программа, буферы ====== */
@@ -751,7 +767,7 @@
 
   /**
    * Полная длина стрелки в направлении (ux, uy) (холст, y вниз), px: наибольшая L от 0 до ARROW_MAX_PX (шаг 2 px), при
-   * которой стрелка от ARROW_R0_PX до ARROW_R0_PX + L (полоса ±ARROW_BAND_PX) и — если text — подпись угла шириной tw (и
+   * которой стрелка от arrowR0 до arrowR0 + L (полоса ±ARROW_BAND_PX) и — если text — подпись угла шириной tw (и
    * вторая строка шириной nw) за острием не задевают rects и не выходят за холст; и так для каждой меньшей длины (стрелка
    * короче — подпись ближе к прицелу). → L или −1 (не влезает даже при L = 0).
    */
@@ -760,16 +776,16 @@
     var halfW = Math.max(tw, nw || 0) / 2 + 2;
     for (var L = 0; L <= ARROW_MAX_PX; L += 2) {
       var ok = true;
-      for (var d = ARROW_R0_PX; ok && d <= ARROW_R0_PX + L + 0.001; d += 4) {
+      for (var d = arrowR0; ok && d <= arrowR0 + L + 0.001; d += 4) {
         var x = cx + ux * d, y = cy + uy * d;
         if (boxBlocked(x - ARROW_BAND_PX, y - ARROW_BAND_PX, x + ARROW_BAND_PX, y + ARROW_BAND_PX, rects)) ok = false;
       }
       if (ok) {
-        var xe = cx + ux * (ARROW_R0_PX + L), ye = cy + uy * (ARROW_R0_PX + L);
+        var xe = cx + ux * (arrowR0 + L), ye = cy + uy * (arrowR0 + L);
         if (boxBlocked(xe - ARROW_BAND_PX, ye - ARROW_BAND_PX, xe + ARROW_BAND_PX, ye + ARROW_BAND_PX, rects)) ok = false;
       }
       if (ok && text) {
-        var tx = cx + ux * (ARROW_R0_PX + L + ARROW_TEXT_GAP_PX), ty = cy + uy * (ARROW_R0_PX + L + ARROW_TEXT_GAP_PX);
+        var tx = cx + ux * (arrowR0 + L + arrowTextGap), ty = cy + uy * (arrowR0 + L + arrowTextGap);
         if (boxBlocked(tx - halfW, ty - 9, tx + halfW, ty + 9 + (nw ? 16 : 0), rects)) ok = false;
       }
       if (!ok) break;
@@ -786,12 +802,20 @@
    * спутнику в обзоре). → { dirDeg, offDeg, len, full, fit: 'text' | 'no-text' | 'none', x0, y0, x1, y1, text, name } —
    * x0, y0 — начало стрелки, x1, y1 — её конец (острие), px холста; fit: 'no-text' — подпись не влезла, 'none' — не влезла
    * и сама стрелка.
+   * opt (задача 5-28, стрелка к метке цели до калибровки): { text — подпись за острием вместо угла (число «разницы» строки
+   * панели), zone — зона прицела калибровки: стрелка начинается за ней (calibArrowStart), keepOut — рамка метки цели в
+   * кадре { l, t, r, b }: стрелка с числом на неё не заходит (в ответе lim — сколько до неё места, px) }; без opt — как
+   * прежде, от круга прицела ARROW_R0_PX.
    */
-  function drawAimArrow(h, rects, name) {
+  function drawAimArrow(h, rects, name, opt) {
     var ux = h.dirDeg == null ? 0 : Math.cos(h.dirDeg * DEG), uy = h.dirDeg == null ? 0 : -Math.sin(h.dirDeg * DEG);   // холст: y вниз
-    var label = Math.round(h.offDeg) + '°';
+    arrowR0 = opt && opt.zone ? calibArrowStart(opt.zone, ux, uy) : ARROW_R0_PX;
+    var label = opt && opt.text ? String(opt.text) : Math.round(h.offDeg) + '°';
     ctx.font = ARROW_FONT;
     var tw = ctx.measureText(label).width;
+    // 5-28: число «разницы» шире угла при стрелке к спутнику («+60,6°» против «120°»): его центр отодвигается от острия на
+    // полуразмер числа вдоль стрелки — число не ложится на наконечник. У стрелки к спутнику — прежние ARROW_TEXT_GAP_PX.
+    arrowTextGap = opt && opt.text ? Math.max(ARROW_TEXT_GAP_PX, Math.abs(ux) * tw / 2 + Math.abs(uy) * LABEL_HALF_H + 4) : ARROW_TEXT_GAP_PX;
     ctx.font = LABEL_FONT;
     var nw = name ? ctx.measureText(name).width : 0;
     rects = rects || [];
@@ -803,12 +827,28 @@
     if (fit === 'no-text' && full < ARROW_HEAD_PX) fit = 'none';
     var s = h.offDeg >= 90 ? 1 : Math.sin(h.offDeg * DEG);
     var len = Math.max(0, full) * s;
+    // 5-28: метка цели в кадре (opt.keepOut — её рамка с полем) длину стрелки не задаёт, а только ограничивает: длина — по
+    // правилу стрелки к спутнику (полная × sin угла), но стрелка с числом на метку не заходит (lim — сколько до неё места).
+    // С числом до метки не помещается — стрелка без числа; не помещается и наконечник — стрелки нет: метка рядом видна сама.
+    var lim = null;
+    if (opt && opt.keepOut && fit !== 'none') {
+      var rk = rects.concat([opt.keepOut]);
+      lim = arrowFit(ux, uy, tw, 0, rk, fit === 'text');
+      if (fit === 'text' && lim < ARROW_HEAD_PX) {
+        fit = 'no-text';
+        full = arrowFit(ux, uy, 0, 0, rects, false);
+        lim = arrowFit(ux, uy, 0, 0, rk, false);
+        len = Math.max(0, full) * s;
+      }
+      if (lim < ARROW_HEAD_PX) fit = 'none';
+      else len = Math.min(len, lim);
+    }
     var out = { dirDeg: h.dirDeg, offDeg: h.offDeg, len: len, full: full, fit: fit, x0: null, y0: null, x1: null, y1: null,
-      text: null, name: name || null };
+      text: null, name: name || null, r0: arrowR0, lim: lim };
     if (h.dirDeg == null || len < 2 || fit === 'none') { out.len = 0; return out; }
     var cx = width / 2, cy = height / 2;
-    var x0 = cx + ux * ARROW_R0_PX, y0 = cy + uy * ARROW_R0_PX;
-    var x1 = cx + ux * (ARROW_R0_PX + len), y1 = cy + uy * (ARROW_R0_PX + len);
+    var x0 = cx + ux * arrowR0, y0 = cy + uy * arrowR0;
+    var x1 = cx + ux * (arrowR0 + len), y1 = cy + uy * (arrowR0 + len);
     var hl = Math.min(ARROW_HEAD_PX, len), hw = 6;
     var bx = x1 - ux * hl, by = y1 - uy * hl;            // основание наконечника
     var px = -uy, py = ux;                                 // поперёк стрелки
@@ -850,11 +890,11 @@
     ctx.shadowBlur = 4;
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = 1;
-    var tx = x1 + ux * ARROW_TEXT_GAP_PX, ty = y1 + uy * ARROW_TEXT_GAP_PX;
+    var tx = x1 + ux * arrowTextGap, ty = y1 + uy * arrowTextGap;
     tx = Math.max(LABEL_MARGIN + tw / 2, Math.min(tx, width - LABEL_MARGIN - tw / 2));
     ty = Math.max(LABEL_MARGIN + LABEL_HALF_H, Math.min(ty, height - LABEL_MARGIN - LABEL_HALF_H));
     ctx.fillText(out.text, tx, ty);
-    out.textX = tx; out.textY = ty;
+    out.textX = tx; out.textY = ty; out.textW = tw;
     if (name) {
       ctx.font = LABEL_FONT;
       var nw = ctx.measureText(name).width;
@@ -868,15 +908,199 @@
   }
 
   /* ==========================================================================
+     Вид «до калибровки» (задача 5-28): пунктир и прозрачность метки, подпись вне зоны прицела, начало стрелки за прицелом
+     калибровки, кадр панели калибровки.
+     ========================================================================== */
+  function preStyleOn() {
+    ctx.globalAlpha = CALIB_PRE_ALPHA;
+    if (ctx.setLineDash) ctx.setLineDash(CALIB_PRE_DASH);
+  }
+
+  function preStyleOff() {
+    if (ctx.setLineDash) ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+  }
+
+  /** Прямоугольник [l, t, r, b] задевает зону прицела калибровки: круг zone.r и (у ориентира) черту barHalfW × barHalfH. */
+  function inAimZone(l, t, r, b, zone) {
+    if (!zone) return false;
+    var cx = width / 2, cy = height / 2;
+    if (zone.r > 0) {
+      var dx = Math.max(l - cx, 0, cx - r), dy = Math.max(t - cy, 0, cy - b);
+      if (dx * dx + dy * dy < zone.r * zone.r) return true;
+    }
+    if (zone.barHalfH > 0) {
+      var hw = (zone.barHalfW || 1) + 2;
+      if (l < cx + hw && cx - hw < r && t < cy + zone.barHalfH && cy - zone.barHalfH < b) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Начало стрелки при калибровке, px от центра: за зоной прицела калибровки в направлении (ux, uy) — за кругом zone.r, а
+   * если стрелка идёт вдоль черты прицела ориентира (zone.barHalfH) — за концом черты. Не ближе ARROW_R0_PX.
+   */
+  function calibArrowStart(zone, ux, uy) {
+    var r0 = ARROW_R0_PX;
+    if (zone.r > 0) r0 = Math.max(r0, zone.r + CALIB_ZONE_PAD_PX);
+    if (zone.barHalfH > 0) {
+      var hw = (zone.barHalfW || 1) + ARROW_BAND_PX;
+      var exit = Math.min(Math.abs(ux) > 1e-9 ? hw / Math.abs(ux) : Infinity,
+        Math.abs(uy) > 1e-9 ? zone.barHalfH / Math.abs(uy) : Infinity);
+      if (isFinite(exit)) r0 = Math.max(r0, exit + CALIB_ZONE_PAD_PX);
+    }
+    return r0;
+  }
+
+  /**
+   * Подпись метки «до калибровки» («Солнце — по компасу»): рядом с меткой (x, y; rw, rh — её полуширина и полувысота), но не
+   * в зоне прицела калибровки — там человек смотрит на настоящую цель. Места по порядку: справа сверху (как у метки после
+   * калибровки), справа снизу, слева сверху, слева снизу — вплотную к метке и ещё дважды с отступом вбок (24 и 48 px: рядом
+   * может стоять число стрелки); затем под меткой и над меткой — по центру, от правого и от левого
+   * её края (со сдвигом внутрь холста), восемь раз всё дальше от метки (шаг 18 px: у прицела, у кнопок и у панели
+   * ближние места заняты). Три прохода: первое место, где подпись не задевает ничего из avoid (строки
+   * и кнопки поверх холста, стрелку из прицела и её число); такого нет — где не задевает хотя бы own (стрелку и число: они на
+   * том же холсте); и такого нет — любое из мест на холсте вне зоны прицела; нет и его (метка у самого прицела) — справа
+   * снизу от зоны прицела. Место прошлого кадра (preCaptionSpot) остаётся, пока годится, — подпись не прыгает.
+   * → { text, x — левый край, y — середина строки, width }.
+   */
+  function drawPreCaption(text, x, y, rw, rh, color, zone, avoid, own) {
+    if (!text) { preCaptionSpot = -1; return null; }
+    ctx.font = LABEL_FONT;
+    var tw = ctx.measureText(text).width;
+    var cx = width / 2, cy = height / 2;
+    var fits = function (lx, ly, rects) {
+      for (var j = 0; j < rects.length; j++) {        // с полем: подпись не вплотную к кнопке, панели, стрелке и числу
+        var q = rects[j];
+        if (lx - 4 < q.r && q.l < lx + tw + 4 && ly - LABEL_HALF_H - 3 < q.b && q.t < ly + LABEL_HALF_H + 3) return false;
+      }
+      return !boxBlocked(lx, ly - LABEL_HALF_H, lx + tw, ly + LABEL_HALF_H, []) &&
+        !inAimZone(lx - 2, ly - LABEL_HALF_H, lx + tw + 2, ly + LABEL_HALF_H, zone);
+    };
+    var inside = function (lx) { return Math.max(LABEL_MARGIN, Math.min(lx, width - LABEL_MARGIN - tw)); };
+    var right = x + rw + 8, left = x - rw - 8 - tw, mid = inside(x - tw / 2);
+    var spots = [];
+    for (var sh = 0; sh <= 48; sh += 24) {
+      spots.push([right + sh, y - rw - 6], [right + sh, y + rw + 6], [left - sh, y - rw - 6], [left - sh, y + rw + 6]);
+    }
+    for (var k = 0; k < 8; k++) {
+      var dy = rh + 18 + 18 * k;
+      spots.push([mid, y + dy], [mid, y - dy], [inside(right), y - dy], [inside(right), y + dy], [inside(left), y - dy], [inside(left), y + dy]);
+    }
+    var tiers = [avoid || [], own || [], []];
+    var lx = null, ly = null, used = -1;
+    for (var pass = 0; pass < tiers.length && lx === null; pass++) {
+      for (var i = 0; i < spots.length; i++) {
+        if (fits(spots[i][0], spots[i][1], tiers[pass])) { lx = spots[i][0]; ly = spots[i][1]; if (pass === 0) used = i; break; }
+      }
+    }
+    // Подпись не прыгает от дрожи компаса: место прошлого кадра остаётся, пока оно годится (ничего не задевает) и не дальше
+    // лучшего больше чем на один круг мест (6 мест — 18 px)
+    var prev = preCaptionSpot;
+    if (used >= 0 && prev > used && prev < spots.length && prev - used <= 6 && fits(spots[prev][0], spots[prev][1], tiers[0])) {
+      used = prev; lx = spots[prev][0]; ly = spots[prev][1];
+    }
+    preCaptionSpot = used;
+    if (lx === null) {
+      var zr = zone && zone.r > 0 ? zone.r : rw;
+      lx = Math.max(LABEL_MARGIN, Math.min(cx + zr * 0.75 + 4, width - LABEL_MARGIN - tw));
+      ly = Math.max(LABEL_MARGIN + LABEL_HALF_H, Math.min(cy + zr * 0.75 + 4 + LABEL_HALF_H, height - LABEL_MARGIN - LABEL_HALF_H));
+    }
+    ctx.globalAlpha = CALIB_PRE_CAPTION_ALPHA;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = color;
+    ctx.shadowColor = 'rgba(0,0,0,0.9)';
+    ctx.shadowBlur = 4;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1;
+    ctx.fillText(text, lx, ly);
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.globalAlpha = 1;
+    return { text: text, x: lx, y: ly, width: tw };
+  }
+
+  /**
+   * Кадр панели калибровки (params.mode === 'calibrating'): холст чистый, на нём только метка выбранной цели в её расчётном
+   * месте по нынешней картинке и стрелка из прицела к ней — горизонта, букв и спутников до калибровки нет (их курс был бы
+   * компасным без пометки). params.calibView (от ar.js) — { id: 'sun' | 'moon' | 'landmark', azimuth, elevation (у ориентира —
+   * высота оси камеры: высота ориентира не задана), caption, hint — aimHint расчётного места (направление и угол стрелки),
+   * arrow — показывать ли стрелку, arrowText — число при ней («разница» строки панели), zone — зона прицела калибровки }
+   * или null — показывать нечего (цель не выбрана, датчики молчат, картинку ведёт не компас).
+   * Проекция метки — та же, что у меток после калибровки: матрица экрана и фокус этого кадра.
+   */
+  function drawCalibView(params, focalPx) {
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+    lastLandmark = null;
+    lastMarkerPositions = [];
+    var hints = { screenAngle: params.screenAngle || 0, horizon: null, ticks: [], letters: [], body: null, labels: [],
+      arrow: null, calib: null };
+    lastHints = hints;
+    var cv = params.calibView;
+    var cm = params.orientationMatrix;
+    if (!cv || !isOrientationMatrixValid(cm) || !isFinite(cv.azimuth) || !isFinite(cv.elevation)) { preCaptionSpot = -1; return; }
+    var h = cv.hint || aimHint(cv.azimuth, cv.elevation, cm, focalPx, width, height);
+    var cp = projectReal3D(cv.azimuth, cv.elevation, cm, focalPx, width, height);
+    var rects = params.arrowRects || [];
+    var own = [];                   // стрелка и её число — подпись метки их не задевает
+    // Стрелка — под меткой и на метку не заходит: место метки в кадре (с полем) ограничивает длину стрелки с числом —
+    // середина метки остаётся пустой. Метка у самого прицела — между прицелом и меткой стрелке места нет: её нет,
+    // метка видна сама, числа — в строке панели.
+    if (cv.arrow) {
+      var keepOut = null;
+      if (cp.visible) {
+        var kw = (cv.id === 'landmark' ? LANDMARK_MARK_R : BODY_RING_R) + CALIB_PRE_KEEP_PX;
+        var kh = (cv.id === 'landmark' ? LANDMARK_MARK_HALF_H : BODY_RING_R) + CALIB_PRE_KEEP_PX;
+        keepOut = { l: cp.x - kw, t: cp.y - kh, r: cp.x + kw, b: cp.y + kh };
+      }
+      var ar = drawAimArrow(h, rects, null, { text: cv.arrowText, zone: cv.zone || {}, keepOut: keepOut });
+      ar.mode = 'calib';
+      ar.inFrame = h.inFrame;
+      hints.arrow = ar;
+      if (ar.len > 0) {
+        own.push({ l: Math.min(ar.x0, ar.x1) - ARROW_BAND_PX, t: Math.min(ar.y0, ar.y1) - ARROW_BAND_PX,
+          r: Math.max(ar.x0, ar.x1) + ARROW_BAND_PX, b: Math.max(ar.y0, ar.y1) + ARROW_BAND_PX });
+        if (ar.text) {
+          own.push({ l: ar.textX - ar.textW / 2 - 2, t: ar.textY - LABEL_HALF_H - 1, r: ar.textX + ar.textW / 2 + 2,
+            b: ar.textY + LABEL_HALF_H + 1 });
+        }
+      }
+    }
+    var cap = null;
+    if (!cp.visible) preCaptionSpot = -1;
+    if (cp.visible) {
+      // подпись — только когда сама метка видна: метка за краем холста (её рисуют с запасом в 100 px) или под панелью или
+      // кнопкой (они поверх холста) — подписи без метки нет
+      var mw = cv.id === 'landmark' ? LANDMARK_MARK_R : BODY_RING_R, mh = cv.id === 'landmark' ? LANDMARK_MARK_HALF_H : BODY_RING_R;
+      var onCanvas = cp.x > -mw && cp.x < width + mw && cp.y > -mh && cp.y < height + mh;
+      // центр метки за краем холста — смотрим ближнюю к нему точку холста: низ холста закрыт панелью калибровки
+      var qx = Math.max(0.5, Math.min(cp.x, width - 0.5)), qy = Math.max(0.5, Math.min(cp.y, height - 0.5));
+      for (var ri = 0; ri < rects.length; ri++) {
+        if (qx > rects[ri].l && qx < rects[ri].r && qy > rects[ri].t && qy < rects[ri].b) onCanvas = false;
+      }
+      var pre = { caption: onCanvas ? (cv.caption || '') : '', zone: cv.zone || null, avoid: rects.concat(own), own: own };
+      cap = cv.id === 'landmark' ? drawLandmarkMarker(cp.x, cp.y, null, pre) : drawBodyMarker(cp.x, cp.y, cv.id, pre);
+    }
+    hints.calib = { id: cv.id, azimuth: cv.azimuth, elevation: cv.elevation, x: cp.x, y: cp.y, visible: cp.visible,
+      caption: cap, offDeg: h.offDeg, arrow: !!(hints.arrow && hints.arrow.len > 0),
+      arrowText: hints.arrow && hints.arrow.len > 0 ? hints.arrow.text : null };
+  }
+
+  /* ==========================================================================
      Метка тела калибровки (задача 5-08, Р3.3): после калибровки по Солнцу или Луне — где это тело по картинке AR.
      Кольцо радиусом BODY_RING_R и четыре риски снаружи; середина пустая — настоящее тело в кадре видно. Если тело в кадре
      не в кольце — картинка ушла: столько и ошибается AR.
      ========================================================================== */
-  function drawBodyMarker(x, y, id) {
+  function drawBodyMarker(x, y, id, pre) {
     var st = BODY_STYLE[id] || BODY_STYLE.sun;
     var r = BODY_RING_R;
     ctx.save();
     ctx.lineCap = 'round';
+    // 5-28: вид «до калибровки» (pre = { caption, zone }) — то же кольцо пунктиром и прозрачнее, подпись — со словами «по
+    // компасу» и не в зоне прицела
+    if (pre) preStyleOn();
     var pass = function (lw, color) {
       ctx.lineWidth = lw;
       ctx.strokeStyle = color;
@@ -891,8 +1115,16 @@
         ctx.stroke();
       }
     };
+    if (pre) ctx.globalAlpha = CALIB_PRE_UNDER_ALPHA;
     pass(4, 'rgba(0,0,0,0.6)');
+    if (pre) ctx.globalAlpha = CALIB_PRE_ALPHA;
     pass(2, st.color);
+    if (pre) {
+      preStyleOff();
+      var cap = drawPreCaption(pre.caption, x, y, r, r, st.color, pre.zone, pre.avoid, pre.own);
+      ctx.restore();
+      return cap;
+    }
     ctx.font = LABEL_FONT;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
@@ -913,9 +1145,10 @@
      Метка ориентира (после калибровки по нему): ромб в точке и вертикальная черта — по ней видно, совпал ли
      азимут метки с предметом; высота метки — где был прицел при «Зафиксировать».
      ========================================================================== */
-  function drawLandmarkMarker(x, y, label) {
+  function drawLandmarkMarker(x, y, label, pre) {
     ctx.save();
     ctx.lineJoin = 'round';
+    if (pre) preStyleOn();          // 5-28: вид «до калибровки» — та же метка пунктиром и прозрачнее
     ctx.beginPath();
     ctx.moveTo(x, y - 34);
     ctx.lineTo(x, y - 10);
@@ -928,10 +1161,18 @@
     ctx.lineTo(x, y - 8);
     ctx.lineWidth = 4;
     ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    if (pre) ctx.globalAlpha = CALIB_PRE_UNDER_ALPHA;
     ctx.stroke();
     ctx.lineWidth = 2;
     ctx.strokeStyle = LANDMARK_COLOR;
+    if (pre) ctx.globalAlpha = CALIB_PRE_ALPHA;
     ctx.stroke();
+    if (pre) {
+      preStyleOff();
+      var cap = drawPreCaption(pre.caption, x, y, LANDMARK_MARK_R, LANDMARK_MARK_HALF_H, LANDMARK_COLOR, pre.zone, pre.avoid, pre.own);
+      ctx.restore();
+      return cap;
+    }
     if (label) {
       ctx.font = LABEL_FONT;
       ctx.textAlign = 'left';
@@ -1232,6 +1473,17 @@
     var sm = screenMatrixOf(params.orientationMatrix, angle);
     if (sm !== params.orientationMatrix) params = Object.assign({}, params, { orientationMatrix: sm });
 
+    // 5-28: кадр панели калибровки — без линий орбит, меток спутников и горизонта: только метка цели и стрелка к ней
+    if (params.mode === 'calibrating') {
+      if (gl) {
+        gl.viewport(0, 0, canvasGL.width, canvasGL.height);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      drawCalibView(params, focalPx);
+      return;
+    }
+
     var colorIndex = buildColorIndex(params);
     if (webglAvailable) {
       drawGLOrbits(params, focalPx, colorIndex);
@@ -1251,6 +1503,7 @@
     lastMarkerPositions = [];
     lastLandmark = null;
     lastHints = null;
+    preCaptionSpot = -1;
   }
 
   window.SatContactArRender = {
@@ -1267,7 +1520,9 @@
     // ticks: [{ az, x, y }], letters: [{ text, az, x, y }], body: { id, azimuth, elevation, x, y, visible } | null,
     // labels: [{ noradId, text, x, y, width, cut, side }], arrow: стрелка из прицела { mode: 'focus' | 'nearest', noradId,
     // dirDeg, offDeg, len, full, fit, x0, y0, x1, y1, text, textX, textY, name, inFrame } | null } в px холста (x подписи — левый
-    // край) или null
+    // край) или null. 5-28, кадр панели калибровки: calib — метка цели «по компасу» { id, azimuth, elevation, x, y, visible,
+    // caption: { text, x, y, width } | null, offDeg, arrow — стрелка нарисована, arrowText — число при ней или null } | null;
+    // стрелка к ней — arrow с mode 'calib' и r0 (начало, px от центра)
     getHints: function () { return lastHints ? JSON.parse(JSON.stringify(lastHints)) : null; },
     // только для чтения: метки последнего кадра — [{ noradId, x, y }] в px холста
     getMarkers: function () {

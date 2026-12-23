@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'satcontact-v35-test7';
+const CACHE_VERSION = 'satcontact-v35-test8';
 const RUNTIME_CACHE = 'satcontact-runtime';
 
 const PRECACHE_URLS = [
