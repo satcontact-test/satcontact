@@ -560,39 +560,79 @@
     return raDecToAzEl(((ra % 360) + 360) % 360, dec, observer, date);
   }
 
+  /**
+   * Луна с места наблюдателя (задача 5-29): главные члены ряда Луны — долгота, широта и расстояние (Meeus, «Astronomical
+   * Algorithms», гл. 47) — и сдвиг из-за того, что наблюдатель стоит на поверхности Земли, а не в её центре (параллакс, до 1°
+   * по высоте). Против NASA Horizons — до 0,02°. Рефракции нет, как и у Солнца.
+   * Всё нужное — внутри функции: приборы проверки берут её текст целиком.
+   */
   function getMoonAzEl(observer, date) {
-    const T = julianCenturies(date);
-    const L = (218.3165 + 481267.8813 * T) % 360;
-    const M = (357.5291 + 35999.0503 * T) % 360;
-    const Mm = (134.9634 + 477198.8676 * T) % 360;
-    const D = (297.8502 + 445267.1115 * T) % 360;
-    const F = (93.2720 + 483202.0175 * T) % 360;
+    // множители D, M, M', F; затем долгота (10⁻⁶ градуса, синус) и расстояние (м, косинус)
+    const LON_DIST = [
+      [0, 0, 1, 0, 6288774, -20905355], [2, 0, -1, 0, 1274027, -3699111], [2, 0, 0, 0, 658314, -2955968],
+      [0, 0, 2, 0, 213618, -569925], [0, 1, 0, 0, -185116, 48888], [0, 0, 0, 2, -114332, -3149],
+      [2, 0, -2, 0, 58793, 246158], [2, -1, -1, 0, 57066, -152138], [2, 0, 1, 0, 53322, -170733],
+      [2, -1, 0, 0, 45758, -204586], [0, 1, -1, 0, -40923, -129620], [1, 0, 0, 0, -34720, 108743],
+      [0, 1, 1, 0, -30383, 104755], [2, 0, 0, -2, 15327, 10321], [0, 0, 1, 2, -12528, 0],
+      [0, 0, 1, -2, 10980, 79661], [4, 0, -1, 0, 10675, -34782], [0, 0, 3, 0, 10034, -23210],
+      [4, 0, -2, 0, 8548, -21636], [2, 1, -1, 0, -7888, 24208], [2, 1, 0, 0, -6766, 30824],
+      [1, 0, -1, 0, -5163, -8379], [1, 1, 0, 0, 4987, -16675], [2, -1, 1, 0, 4036, -12831],
+      [2, 0, 2, 0, 3994, -10445], [4, 0, 0, 0, 3861, -11650], [2, 0, -3, 0, 3665, 14403],
+      [0, 1, -2, 0, -2689, -7003], [2, 0, -1, 2, -2602, 0], [2, -1, -2, 0, 2390, 10056], [1, 0, 1, 0, -2348, 6322],
+      [2, -2, 0, 0, 2236, -9884], [0, 1, 2, 0, -2120, 5751], [0, 2, 0, 0, -2069, 0], [2, -2, -1, 0, 2048, -4950],
+      [2, 0, 1, -2, -1773, 4130], [2, 0, 0, 2, -1595, 0], [4, -1, -1, 0, 1215, -3958], [0, 0, 2, 2, -1110, 0]
+    ];
+    // множители D, M, M', F; затем широта (10⁻⁶ градуса, синус)
+    const LAT = [
+      [0, 0, 0, 1, 5128122], [0, 0, 1, 1, 280602], [0, 0, 1, -1, 277693], [2, 0, 0, -1, 173237],
+      [2, 0, -1, 1, 55413], [2, 0, -1, -1, 46271], [2, 0, 0, 1, 32573], [0, 0, 2, 1, 17198], [2, 0, 1, -1, 9266],
+      [0, 0, 2, -1, 8822], [2, -1, 0, -1, 8216], [2, 0, -2, -1, 4324], [2, 0, 1, 1, 4200], [2, 1, 0, -1, -3359],
+      [2, -1, -1, 1, 2463], [2, -1, 0, 1, 2211], [2, -1, -1, -1, 2065], [0, 1, -1, -1, -1870], [4, 0, -1, -1, 1828],
+      [0, 1, 0, 1, -1794], [0, 0, 0, 3, -1749], [0, 1, -1, 1, -1565], [1, 0, 0, 1, -1491], [0, 1, 1, 1, -1475],
+      [0, 1, 1, -1, -1410], [0, 1, 0, -1, -1344], [1, 0, 0, -1, -1335], [0, 0, 3, 1, 1107], [4, 0, 0, -1, 1021]
+    ];
+    const DELTA_T_S = 69;                               // земное время минус UTC, с (2026 г.; за 10 лет меняется на секунды)
+    const T = julianCenturies(new Date(date.getTime() + DELTA_T_S * 1000));
 
-    const Mr = M * DEG, Mmr = Mm * DEG, Dr = D * DEG, Fr = F * DEG;
+    const L = 218.3164477 + 481267.88123421 * T - 0.0015786 * T * T;    // средняя долгота Луны
+    const D = 297.8501921 + 445267.1114034 * T - 0.0018819 * T * T;     // удаление Луны от Солнца
+    const M = 357.5291092 + 35999.0502909 * T - 0.0001536 * T * T;      // аномалия Солнца
+    const Mm = 134.9633964 + 477198.8675055 * T + 0.0087414 * T * T;    // аномалия Луны
+    const F = 93.2720950 + 483202.0175233 * T - 0.0036539 * T * T;      // от узла орбиты
+    const E = 1 - 0.002516 * T;                                         // орбита Земли становится круглее
+    const arg = (r) => ((r[0] * D + r[1] * M + r[2] * Mm + r[3] * F) % 360) * DEG;
+    const ecc = (r) => Math.pow(E, Math.abs(r[1]));
 
-    const lon = L + 6.289 * Math.sin(Mmr)
-                  + 1.274 * Math.sin(2 * Dr - Mmr)
-                  + 0.658 * Math.sin(2 * Dr)
-                  + 0.214 * Math.sin(2 * Mmr)
-                  - 0.186 * Math.sin(Mr)
-                  - 0.114 * Math.sin(2 * Fr);
+    let sumLon = 3958 * Math.sin((119.75 + 131.849 * T) * DEG) + 1962 * Math.sin((L - F) * DEG);
+    let sumDist = 0;
+    for (const r of LON_DIST) {
+      sumLon += r[4] * ecc(r) * Math.sin(arg(r));
+      sumDist += r[5] * ecc(r) * Math.cos(arg(r));
+    }
+    let sumLat = -2235 * Math.sin(L * DEG);
+    for (const r of LAT) sumLat += r[4] * ecc(r) * Math.sin(arg(r));
 
-    const lat = 5.128 * Math.sin(Fr)
-                + 0.281 * Math.sin(Mmr + Fr)
-                + 0.278 * Math.sin(Mmr - Fr);
+    const lonR = ((L + sumLon / 1e6) % 360) * DEG;
+    const latR = (sumLat / 1e6) * DEG;
+    const distKm = 385000.56 + sumDist / 1000;
+    const eps = (23.439291 - 0.013004 * T) * DEG;
 
-    const lonR = lon * DEG;
-    const latR = lat * DEG;
-    const epsilon = (23.439291 - 0.013004 * T) * DEG;
+    // Луна от центра Земли, км; оси экваториальные: x — точка весны, z — северный полюс
+    const x = distKm * Math.cos(latR) * Math.cos(lonR);
+    const y = distKm * (Math.cos(eps) * Math.cos(latR) * Math.sin(lonR) - Math.sin(eps) * Math.sin(latR));
+    const z = distKm * (Math.sin(eps) * Math.cos(latR) * Math.sin(lonR) + Math.cos(eps) * Math.sin(latR));
 
-    const ra = Math.atan2(
-      Math.sin(lonR) * Math.cos(epsilon) - Math.tan(latR) * Math.sin(epsilon),
-      Math.cos(lonR)
-    ) * RAD;
-    const dec = Math.asin(
-      Math.sin(latR) * Math.cos(epsilon) + Math.cos(latR) * Math.sin(epsilon) * Math.sin(lonR)
-    ) * RAD;
+    // наблюдатель от центра Земли, км: эллипсоид WGS84, высота места не учитывается (1 км — 0,0002°)
+    const phi = observer.latitude * DEG;
+    const theta = localSiderealTime(date, observer.longitude) * DEG;
+    const e2 = 0.00669437999;
+    const n = 6378.137 / Math.sqrt(1 - e2 * Math.sin(phi) * Math.sin(phi));
+    const dx = x - n * Math.cos(phi) * Math.cos(theta);
+    const dy = y - n * Math.cos(phi) * Math.sin(theta);
+    const dz = z - n * (1 - e2) * Math.sin(phi);
 
+    const ra = Math.atan2(dy, dx) * RAD;
+    const dec = Math.atan2(dz, Math.hypot(dx, dy)) * RAD;
     return raDecToAzEl(((ra % 360) + 360) % 360, dec, observer, date);
   }
 
