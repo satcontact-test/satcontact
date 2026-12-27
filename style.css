@@ -1336,22 +1336,24 @@ body {
   pointer-events: auto;
 }
 
+/* Поверх живого видео нет backdrop-filter ни у одной кнопки и панели AR (5-30): браузер считал размытие заново на каждый
+   кадр — на POCO M5s это больше половины работы видеокарты, метки шли рывками. Вместо него фон чуть плотнее: на чёрном
+   кадре он прежний, на светлом — темнее. Хватит одного размытого элемента, чтобы вернуть почти всю цену. */
 .ar-view__back {
   padding: 8px 12px;
   font-size: 0.875rem;
   font-family: var(--font-sans);
   color: rgba(255, 255, 255, 0.9);
-  background: rgba(0, 0, 0, 0.3);
+  background: rgba(0, 0, 0, 0.5);
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: var(--radius-sm);
   cursor: pointer;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
-  backdrop-filter: blur(4px);
 }
 
 .ar-view__back:hover,
 .ar-view__back:focus {
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.65);
   outline: none;
 }
 
@@ -1361,22 +1363,21 @@ body {
   font-family: var(--font-sans);
   font-weight: 600;
   color: var(--text-primary);
-  background: rgba(82, 136, 193, 0.6);
+  background: rgba(65, 108, 154, 0.75);
   border: 1px solid rgba(82, 136, 193, 0.4);
   border-radius: var(--radius-sm);
   cursor: pointer;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
-  backdrop-filter: blur(4px);
 }
 
 .ar-view__all:hover,
 .ar-view__all:focus {
-  background: rgba(82, 136, 193, 0.8);
+  background: rgba(72, 120, 171, 0.9);
   outline: none;
 }
 
 .ar-view__all.active {
-  background: rgba(82, 136, 193, 0.35);
+  background: rgba(55, 93, 133, 0.5);
   border-color: var(--accent);
 }
 
@@ -1392,13 +1393,12 @@ body {
   font-family: var(--font-mono);
   line-height: 1.2;
   color: rgba(255, 255, 255, 0.9);
-  background: rgba(0, 0, 0, 0.3);
+  background: rgba(0, 0, 0, 0.5);
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: var(--radius-sm);
   cursor: pointer;
   white-space: nowrap;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
-  backdrop-filter: blur(4px);
 }
 
 .ar-view__fov-btn[hidden] {
@@ -1407,7 +1407,7 @@ body {
 
 .ar-view__fov-btn:hover,
 .ar-view__fov-btn:focus {
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.65);
   outline: none;
 }
 
@@ -1419,6 +1419,7 @@ body {
 /* данные помощника к этой камере не применены — причина в карточке */
 .ar-view__fov-btn--warn {
   color: #ffb347;
+  background: rgba(0, 0, 0, 0.62);
   border-color: rgba(255, 179, 71, 0.7);
 }
 
@@ -1439,10 +1440,9 @@ body {
   line-height: 1.3;
   text-align: left;
   color: rgba(255, 255, 255, 0.95);
-  background: rgba(0, 0, 0, 0.72);
+  background: rgba(0, 0, 0, 0.8);
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: var(--radius-sm);
-  backdrop-filter: blur(6px);
   overflow: hidden;
   pointer-events: auto;
 }
@@ -1798,8 +1798,7 @@ body {
   left: 0;
   right: 0;
   z-index: 20;
-  background: rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(8px);
+  background: rgba(0, 0, 0, 0.72);
   padding: 10px 12px;
   padding-bottom: calc(10px + var(--safe-bottom));
   border-radius: 16px 16px 0 0;
@@ -1817,6 +1816,12 @@ body {
 
 .ar-view__calib-panel[hidden] {
   display: none !important;
+}
+
+/* Под открытой панелью лежат строки GPS и АЗ/ЭЛ: размытие превращало их в пятна, без него они просвечивали бы (5-30).
+   Панель закрывает их целиком, поэтому на это время они не рисуются; место за ними остаётся. */
+.ar-view__calib-panel:not([hidden]) ~ .ar-view__hud {
+  visibility: hidden;
 }
 
 /* Цель выбрана — заголовок-вопрос больше не нужен, место — прицелу */
@@ -2034,12 +2039,11 @@ body {
   font-size: 0.9375rem;
   line-height: 1.1;
   color: rgba(255, 255, 255, 0.9);
-  background: rgba(0, 0, 0, 0.45);
+  background: rgba(0, 0, 0, 0.55);
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 50%;
   cursor: pointer;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
-  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2048,7 +2052,7 @@ body {
 
 .ar-view__recalib-btn:hover,
 .ar-view__recalib-btn:focus {
-  background: rgba(82, 136, 193, 0.4);
+  background: rgba(46, 77, 109, 0.7);
   border-color: var(--accent);
   outline: none;
 }
@@ -2066,12 +2070,11 @@ body {
   font-family: var(--font-sans);
   line-height: 1.1;
   color: rgba(255, 255, 255, 0.9);
-  background: rgba(0, 0, 0, 0.45);
+  background: rgba(0, 0, 0, 0.55);
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 50%;
   cursor: pointer;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
-  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2086,7 +2089,7 @@ body {
 }
 
 .ar-view__view-zoom-btn.active {
-  background: rgba(82, 136, 193, 0.45);
+  background: rgba(51, 84, 120, 0.72);
   border-color: var(--accent);
 }
 
@@ -2114,12 +2117,11 @@ body {
   font-size: 1.6875rem;
   line-height: 1;
   color: rgba(255, 255, 255, 0.9);
-  background: rgba(0, 0, 0, 0.45);
+  background: rgba(0, 0, 0, 0.55);
   border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 50%;
   cursor: pointer;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
-  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2127,7 +2129,7 @@ body {
 
 .ar-view__sound-btn:hover,
 .ar-view__sound-btn:focus {
-  background: rgba(82, 136, 193, 0.4);
+  background: rgba(46, 77, 109, 0.7);
   border-color: var(--accent);
   outline: none;
 }
